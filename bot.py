@@ -107,7 +107,6 @@ def render_schedule_image(schedule_json, updated_str):
 
     fonts = get_fonts()
 
-    # Цвета светлой темы
     BG = "#F3F6FA"
     CARD_BG = "#FFFFFF"
     BORDER = "#E2E8F0"
@@ -129,7 +128,6 @@ def render_schedule_image(schedule_json, updated_str):
 
     width = pad_x * 2 + card_w * cols + gap * (cols - 1)
 
-    # Считаем высоту каждой колонки
     col_heights = [0] * cols
     placements = []
     for d in days:
@@ -143,11 +141,9 @@ def render_schedule_image(schedule_json, updated_str):
     img = Image.new("RGB", (width, height), BG)
     draw = ImageDraw.Draw(img)
 
-    # Шапка
     draw.text((pad_x, 32), "Расписание • 10-2", font=fonts["title"], fill=TEXT_DARK)
     draw.text((pad_x, 82), f"Обновлено: {updated_str}", font=fonts["subtitle"], fill=TEXT_MUTED)
 
-    # Карточки дней
     for col_idx, y_off, card_h, d in placements:
         x = pad_x + col_idx * (card_w + gap)
         y = header_h + y_off
@@ -157,7 +153,6 @@ def render_schedule_image(schedule_json, updated_str):
             radius=18, fill=CARD_BG, outline=BORDER, width=2
         )
 
-        # Название дня
         day_title = d.get("day", "День")
         draw.text((x + 24, y + 16), day_title, font=fonts["day"], fill=ACCENT)
         draw.line([(x + 20, y + card_head_h - 4), (x + card_w - 20, y + card_head_h - 4)], fill=LINE, width=2)
@@ -174,19 +169,15 @@ def render_schedule_image(schedule_json, updated_str):
             t_str = str(les.get("time", "")).strip()
             room = str(les.get("room", "")).strip()
 
-            # Обрезаем слишком длинное название предмета
             if len(subj) > 32:
                 subj = subj[:31] + "…"
 
-            # Номер и предмет
             draw.text((x + 24, ry + 8), f"{num}.", font=fonts["subj"], fill=TEXT_MUTED)
             draw.text((x + 58, ry + 8), subj, font=fonts["subj"], fill=TEXT_DARK)
 
-            # Время под предметом
             if t_str:
                 draw.text((x + 58, ry + 32), t_str, font=fonts["meta"], fill=TEXT_MUTED)
 
-            # Плашка кабинета справа
             if room and room not in ("-", "—", "None", "null"):
                 room_label = f"каб. {room}" if room.isdigit() else room
                 bbox = draw.textbbox((0, 0), room_label, font=fonts["room"])
@@ -458,4 +449,117 @@ def handle_callbacks(call):
     msg_id = call.message.message_id
 
     if call.data == "act_menu":
-        safe_edit(chat_id, msg_id
+        safe_edit(chat_id, msg_id, menu_text(), reply_markup=main_menu_kb())
+
+    elif call.data == "act_dz":
+        run_homework_flow(chat_id, msg_id)
+
+    elif call.data == "act_sched":
+        data = load_data()
+        if os.path.exists(SCHED_IMG):
+            with open(SCHED_IMG, "rb") as photo:
+                bot.send_photo(
+                    chat_id, photo,
+                    caption=f"📅 <b>Актуальное расписание 10-2</b>\n<i>Обновлено: {data.get('schedule_updated', '—')}</i>",
+                    message_thread_id=call.message.message_thread_id
+                )
+        else:
+            safe_edit(
+                chat_id, msg_id,
+                f"📅 <b>Актуальное расписание</b>\n<i>Обновлено: {data.get('schedule_updated', '—')}</i>\n\n{data['schedule']}",
+                reply_markup=back_kb()
+            )
+
+    elif call.data == "act_status":
+        data = load_data()
+        count = len(data["messages"])
+        last_msg = data["messages"][-1]["date"] if count > 0 else "—"
+        filter_status = f"Ветка <code>{TARGET_THREAD_ID}</code>" if TARGET_THREAD_ID else "Все ветки"
+        text = (
+            f"📊 <b>Состояние бота</b>\n\n"
+            f"🟢 Статус: <b>В сети 24/7</b>\n"
+            f"🎯 Отслеживание: {filter_status}\n"
+            f"💬 Сообщений в памяти: <b>{count} / 150</b>\n"
+            f"🕒 Последняя запись: <code>{last_msg}</code>\n"
+            f"📅 Расписание от: <code>{data.get('schedule_updated', '—')}</code>"
+        )
+        safe_edit(chat_id, msg_id, text, reply_markup=back_kb())
+
+    elif call.data == "act_help":
+        text = (
+            "❓ <b>Что я умею</b>\n\n"
+            "• <code>/menu</code> — панель с кнопками\n"
+            "• <code>/dz</code> — собрать домашку на завтра\n"
+            "• <code>/raspisanie</code> — ответь на <b>.xlsx</b> или фото, чтобы получить картинку расписания 10-2\n"
+            "• <code>/ask вопрос</code> — найти что угодно в чате\n"
+            "• <code>/id</code> — ID текущей ветки\n\n"
+            "<i>👀 — запомнил текст | ⚡️ — распознал фото</i>"
+        )
+        safe_edit(chat_id, msg_id, text, reply_markup=back_kb())
+
+# === ПРОСЛУШИВАНИЕ ВЕТКИ ===
+@bot.message_handler(content_types=["text", "photo"])
+def log_messages(message):
+    if TARGET_THREAD_ID and str(message.message_thread_id) != str(TARGET_THREAD_ID):
+        return
+    if message.text and message.text.startswith("/"):
+        return
+
+    text_content = message.text or message.caption or ""
+    is_photo = False
+
+    if message.photo:
+        is_photo = True
+        try:
+            file_info = bot.get_file(message.photo[-1].file_id)
+            downloaded = bot.download_file(file_info.file_path)
+            resp = client.models.generate_content(
+                model=MODEL,
+                contents=[
+                    "Кратко и точно перепиши домашнее задание с этого фото (предмет, номера, страницы, суть). Без воды.",
+                    ai_types.Part.from_bytes(data=downloaded, mime_type="image/jpeg")
+                ]
+            )
+            text_content = f"{text_content} [С фото: {resp.text}]".strip()
+        except Exception:
+            text_content = f"{text_content} [Прикреплено фото]".strip()
+
+    if not text_content:
+        return
+
+    data = load_data()
+    data["messages"].append({
+        "date": now_local().strftime("%d.%m %H:%M"),
+        "author": message.from_user.first_name or "Ученик",
+        "text": text_content
+    })
+    save_data(data)
+    react(message, "⚡️" if is_photo else "👀")
+
+# === ЗАПУСК И ВЕБ-СЕРВЕР ===
+app = Flask(__name__)
+
+@app.route("/")
+def home():
+    return "Class 10-2 AI Bot is running!"
+
+def run_web():
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
+
+def setup_commands():
+    try:
+        bot.set_my_commands([
+            tg_types.BotCommand("menu", "Главное меню с кнопками"),
+            tg_types.BotCommand("dz", "Собрать ДЗ на завтра"),
+            tg_types.BotCommand("ask", "Спросить ИИ по истории чата"),
+            tg_types.BotCommand("raspisanie", "Обновить расписание (в ответ на .xlsx / фото)"),
+            tg_types.BotCommand("id", "Узнать ID ветки"),
+        ])
+    except Exception:
+        pass
+
+if __name__ == "__main__":
+    setup_commands()
+    threading.Thread(target=run_web, daemon=True).start()
+    bot.infinity_polling(allowed_updates=["message", "callback_query"])
