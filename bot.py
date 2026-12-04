@@ -21,7 +21,7 @@ TZ = timezone(timedelta(hours=int(os.environ.get("TZ_OFFSET", 4))))
 
 bot = telebot.TeleBot(TG_TOKEN, parse_mode="HTML")
 client = genai.Client(api_key=GEMINI_KEY)
-MODEL = "gemini-2.5-flash"
+MODEL = "gemini-3.5-flash-lite"
 DATA_FILE = "data.json"
 SCHED_IMG = "schedule.png"
 
