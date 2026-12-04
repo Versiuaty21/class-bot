@@ -33,6 +33,23 @@ DAYS_RU = [
 def now_local():
     return datetime.now(TZ)
 
+# === ЗАПРОС К ИИ С АВТОПОВТОРОМ ПРИ 503/429 ===
+def ask_gemini(contents, config=None):
+    last_err = None
+    for attempt in range(3):
+        try:
+            if config:
+                return client.models.generate_content(model=MODEL, contents=contents, config=config)
+            return client.models.generate_content(model=MODEL, contents=contents)
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise e
+    raise last_err
+
 # === БАЗА ДАННЫХ ===
 def load_data():
     if os.path.exists(DATA_FILE):
@@ -91,15 +108,15 @@ def get_fonts():
             return ImageFont.load_default()
 
     return {
-        "title": load(bold, 38),
-        "subtitle": load(reg, 20),
-        "day": load(bold, 24),
-        "subj": load(bold, 19),
-        "meta": load(reg, 16),
-        "room": load(bold, 16),
+        "title": load(bold, 30),
+        "subtitle": load(reg, 17),
+        "day": load(bold, 20),
+        "th": load(bold, 16),
+        "cell": load(reg, 17),
+        "cell_bold": load(bold, 17),
     }
 
-# === ГЕНЕРАЦИЯ КАРТИНКИ РАСПИСАНИЯ (СВЕТЛАЯ ТЕМА) ===
+# === ГЕНЕРАЦИЯ ТАБЛИЦЫ РАСПИСАНИЯ (СТИЛЬ EXCEL) ===
 def render_schedule_image(schedule_json, updated_str):
     days = schedule_json.get("days", [])
     if not days:
@@ -107,89 +124,97 @@ def render_schedule_image(schedule_json, updated_str):
 
     fonts = get_fonts()
 
-    BG = "#F3F6FA"
-    CARD_BG = "#FFFFFF"
-    BORDER = "#E2E8F0"
-    TEXT_DARK = "#0F172A"
-    TEXT_MUTED = "#64748B"
-    ACCENT = "#2563EB"
-    PILL_BG = "#EFF6FF"
-    PILL_TEXT = "#1D4ED8"
-    LINE = "#F1F5F9"
+    BG = "#FFFFFF"
+    BORDER = "#CBD5E1"
+    BORDER_DARK = "#94A3B8"
+    DAY_BG = "#E2E8F0"
+    TH_BG = "#F1F5F9"
+    ROW_ALT = "#F8FAFC"
+    TEXT = "#0F172A"
+    TEXT_MUTED = "#475569"
+
+    col_w = [48, 135, 340, 87]
+    table_w = sum(col_w)
 
     cols = 2 if len(days) > 1 else 1
-    card_w = 560
-    gap = 28
-    pad_x = 40
-    header_h = 125
-    row_h = 54
-    card_head_h = 58
-    card_pad_b = 18
+    gap_x = 28
+    gap_y = 24
+    pad = 32
+    header_h = 92
+    day_h = 38
+    th_h = 32
+    row_h = 34
 
-    width = pad_x * 2 + card_w * cols + gap * (cols - 1)
+    width = pad * 2 + table_w * cols + gap_x * (cols - 1)
 
     col_heights = [0] * cols
     placements = []
     for d in days:
         lessons = d.get("lessons", [])
-        h = card_head_h + max(1, len(lessons)) * row_h + card_pad_b
+        h = day_h + th_h + max(1, len(lessons)) * row_h
         col_idx = col_heights.index(min(col_heights))
         placements.append((col_idx, col_heights[col_idx], h, d))
-        col_heights[col_idx] += h + gap
+        col_heights[col_idx] += h + gap_y
 
-    height = header_h + max(col_heights) + 30
+    height = header_h + max(col_heights) + pad
     img = Image.new("RGB", (width, height), BG)
     draw = ImageDraw.Draw(img)
 
-    draw.text((pad_x, 32), "Расписание • 10-2", font=fonts["title"], fill=TEXT_DARK)
-    draw.text((pad_x, 82), f"Обновлено: {updated_str}", font=fonts["subtitle"], fill=TEXT_MUTED)
+    draw.text((pad, 24), "Расписание уроков — 10-2", font=fonts["title"], fill=TEXT)
+    draw.text((pad, 62), f"Обновлено: {updated_str}", font=fonts["subtitle"], fill=TEXT_MUTED)
 
-    for col_idx, y_off, card_h, d in placements:
-        x = pad_x + col_idx * (card_w + gap)
-        y = header_h + y_off
+    headers = ["№", "Время", "Предмет", "Каб."]
 
-        draw.rounded_rectangle(
-            [x, y, x + card_w, y + card_h],
-            radius=18, fill=CARD_BG, outline=BORDER, width=2
-        )
+    for col_idx, y_off, tbl_h, d in placements:
+        x0 = pad + col_idx * (table_w + gap_x)
+        y0 = header_h + y_off
 
-        day_title = d.get("day", "День")
-        draw.text((x + 24, y + 16), day_title, font=fonts["day"], fill=ACCENT)
-        draw.line([(x + 20, y + card_head_h - 4), (x + card_w - 20, y + card_head_h - 4)], fill=LINE, width=2)
+        draw.rectangle([x0, y0, x0 + table_w, y0 + day_h], fill=DAY_BG, outline=BORDER_DARK, width=1)
+        draw.text((x0 + 12, y0 + 8), str(d.get("day", "День")).upper(), font=fonts["day"], fill=TEXT)
+
+        y_th = y0 + day_h
+        cx = x0
+        for w, title in zip(col_w, headers):
+            draw.rectangle([cx, y_th, cx + w, y_th + th_h], fill=TH_BG, outline=BORDER, width=1)
+            bbox = draw.textbbox((0, 0), title, font=fonts["th"])
+            tw = bbox[2] - bbox[0]
+            tx = cx + (w - tw) // 2 if title in ("№", "Каб.", "Время") else cx + 10
+            draw.text((tx, y_th + 7), title, font=fonts["th"], fill=TEXT_MUTED)
+            cx += w
 
         lessons = d.get("lessons", [])
         if not lessons:
-            draw.text((x + 24, y + card_head_h + 14), "Уроков нет", font=fonts["meta"], fill=TEXT_MUTED)
-            continue
+            y_r = y_th + th_h
+            draw.rectangle([x0, y_r, x0 + table_w, y_r + row_h], fill=BG, outline=BORDER, width=1)
+            draw.text((x0 + 12, y_r + 8), "Уроков нет", font=fonts["cell"], fill=TEXT_MUTED)
+        else:
+            for i, les in enumerate(lessons):
+                y_r = y_th + th_h + i * row_h
+                row_bg = ROW_ALT if i % 2 == 1 else BG
 
-        for i, les in enumerate(lessons):
-            ry = y + card_head_h + i * row_h
-            num = str(les.get("num", i + 1)).strip()
-            subj = str(les.get("subject", "—")).strip()
-            t_str = str(les.get("time", "")).strip()
-            room = str(les.get("room", "")).strip()
+                num = str(les.get("num", i + 1)).strip()
+                t_str = str(les.get("time", "")).strip()
+                subj = str(les.get("subject", "—")).strip()
+                room = str(les.get("room", "")).strip()
+                if room in ("-", "—", "None", "null"):
+                    room = ""
+                if len(subj) > 33:
+                    subj = subj[:32] + "…"
 
-            if len(subj) > 32:
-                subj = subj[:31] + "…"
+                vals = [num, t_str, subj, room]
+                cx = x0
+                for j, (w, val) in enumerate(zip(col_w, vals)):
+                    draw.rectangle([cx, y_r, cx + w, y_r + row_h], fill=row_bg, outline=BORDER, width=1)
+                    fnt = fonts["cell_bold"] if j in (0, 3) else fonts["cell"]
+                    color = TEXT_MUTED if j == 1 else TEXT
+                    if val:
+                        bbox = draw.textbbox((0, 0), val, font=fnt)
+                        tw = bbox[2] - bbox[0]
+                        tx = cx + (w - tw) // 2 if j in (0, 1, 3) else cx + 10
+                        draw.text((tx, y_r + 7), val, font=fnt, fill=color)
+                    cx += w
 
-            draw.text((x + 24, ry + 8), f"{num}.", font=fonts["subj"], fill=TEXT_MUTED)
-            draw.text((x + 58, ry + 8), subj, font=fonts["subj"], fill=TEXT_DARK)
-
-            if t_str:
-                draw.text((x + 58, ry + 32), t_str, font=fonts["meta"], fill=TEXT_MUTED)
-
-            if room and room not in ("-", "—", "None", "null"):
-                room_label = f"каб. {room}" if room.isdigit() else room
-                bbox = draw.textbbox((0, 0), room_label, font=fonts["room"])
-                rw = bbox[2] - bbox[0]
-                pw = rw + 22
-                px = x + card_w - 24 - pw
-                py = ry + 13
-                draw.rounded_rectangle([px, py, px + pw, py + 28], radius=8, fill=PILL_BG)
-                draw.text((px + 11, py + 5), room_label, font=fonts["room"], fill=PILL_TEXT)
-
-            if i < len(lessons) - 1:
-                draw.line([(x + 24, ry + row_h - 1), (x + card_w - 24, ry + row_h - 1)], fill=LINE, width=1)
+        draw.rectangle([x0, y0, x0 + table_w, y0 + tbl_h], outline=BORDER_DARK, width=2)
 
     img.save(SCHED_IMG, format="PNG")
     return SCHED_IMG
@@ -260,8 +285,8 @@ def menu_text():
     return (
         f"⚡ <b>Ассистент класса 10-2</b>\n"
         f"<i>{DAYS_RU[now.weekday()]}, {now.strftime('%d.%m.%Y • %H:%M')}</i>\n\n"
-        f"<blockquote>Я читаю ветку с домашкой, распознаю фото тетрадей и доски, "
-        f"а из школьного Excel сам делаю картинку с расписанием 10-2.</blockquote>\n\n"
+        f"<blockquote>Запоминаю только ДЗ в формате <code>предмет: задание</code> и фото, "
+        f"игнорирую флуд и делаю таблицу расписания из Excel.</blockquote>\n\n"
         f"Выбери действие ниже 👇"
     )
 
@@ -271,12 +296,12 @@ def run_homework_flow(chat_id, msg_id):
     if not data["messages"]:
         safe_edit(
             chat_id, msg_id,
-            "📭 <b>Архив пока пуст</b>\n\nКак только кто-то скинет домашку в ветку — я поставлю реакцию 👀 и запомню её.",
+            "📭 <b>Архив пока пуст</b>\n\nПишите домашку через двоеточие (например: <code>алгебра: №123</code>) — я поставлю 👀 и запомню.",
             reply_markup=back_kb()
         )
         return
 
-    safe_edit(chat_id, msg_id, "📂 <b>Шаг 1/3:</b> Открываю архив сообщений...")
+    safe_edit(chat_id, msg_id, "📂 <b>Шаг 1/3:</b> Открываю архив домашки...")
     time.sleep(0.3)
 
     now = now_local()
@@ -291,18 +316,18 @@ def run_homework_flow(chat_id, msg_id):
     history_text = "\n".join([f"[{m['date']}] {m['author']}: {m['text']}" for m in data["messages"]])
 
     prompt = f"""
-Ты — лаконичный и стильный ИИ-ассистент класса 10-2.
+Ты — лаконичный ИИ-ассистент класса 10-2.
 Сегодня: {today_str}. Завтра: {tomorrow_str}.
 
 Актуальное расписание класса:
 {data['schedule']}
 
-Сообщения из ветки «Домашка и расписание»:
+Сохраненные сообщения с ДЗ (формат "предмет: задание" и фото):
 {history_text}
 
 Задача:
 1. Определи уроки на завтра (если завтра выходной — бери ближайший учебный день и укажи его).
-2. Найди самую свежую домашку по каждому предмету.
+2. Найди самую свежую домашку по каждому предмету. Полностью игнорируй случайный флуд, если он попал в базу.
 3. Оформи в Telegram HTML (ТОЛЬКО <b>, <i>, <code>, <blockquote>, без Markdown и без одиночных < >).
 4. Формат:
    🔹 <b>Предмет</b> — задание
@@ -311,7 +336,7 @@ def run_homework_flow(chat_id, msg_id):
 5. Если есть важные пометки (контрольная, сдать тетради) — добавь строкой в конце.
 """
     try:
-        response = client.models.generate_content(model=MODEL, contents=prompt)
+        response = ask_gemini(prompt)
         header = f"📚 <b>Домашка на {DAYS_RU[tomorrow.weekday()]} ({tomorrow.strftime('%d.%m')})</b>\n\n"
         kb = tg_types.InlineKeyboardMarkup()
         kb.add(
@@ -377,16 +402,15 @@ def cmd_schedule(message):
             return
 
         safe_edit(status_msg.chat.id, status_msg.message_id, "🧠 <b>Шаг 2/3:</b> Ищу класс 10-2, время и кабинеты...")
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=contents,
+        response = ask_gemini(
+            contents,
             config=ai_types.GenerateContentConfig(response_mime_type="application/json")
         )
 
         sched_json = json.loads(response.text)
         updated_str = now_local().strftime("%d.%m.%Y в %H:%M")
 
-        safe_edit(status_msg.chat.id, status_msg.message_id, "🎨 <b>Шаг 3/3:</b> Рисую светлую карточку расписания...")
+        safe_edit(status_msg.chat.id, status_msg.message_id, "📊 <b>Шаг 3/3:</b> Рисую таблицу расписания...")
         img_path = render_schedule_image(sched_json, updated_str)
 
         data = load_data()
@@ -414,12 +438,13 @@ def cmd_schedule(message):
 
 @bot.message_handler(commands=["ask"])
 def cmd_ask(message):
-    question = message.text.replace("/ask", "", 1).strip()
+    parts = (message.text or "").split(maxsplit=1)
+    question = parts[1].strip() if len(parts) > 1 else ""
     if not question:
         bot.reply_to(message, "💬 Напиши вопрос после команды, например: <code>/ask когда контрольная?</code>")
         return
 
-    status_msg = bot.reply_to(message, "🔎 <b>Ищу ответ в истории ветки и расписании...</b>")
+    status_msg = bot.reply_to(message, "🔎 <b>Ищу ответ в базе и расписании...</b>")
     data = load_data()
     history_text = "\n".join([f"[{m['date']}] {m['author']}: {m['text']}" for m in data["messages"]])
 
@@ -430,14 +455,14 @@ def cmd_ask(message):
 Расписание:
 {data['schedule']}
 
-История сообщений:
+История ДЗ:
 {history_text}
 
 Вопрос: {question}
 """
     try:
-        response = client.models.generate_content(model=MODEL, contents=prompt)
-        safe_edit(status_msg.chat.id, status_msg.message_id, f"💡 <b>Ответ по чату:</b>\n\n{response.text}")
+        response = ask_gemini(prompt)
+        safe_edit(status_msg.chat.id, status_msg.message_id, f"💡 <b>Ответ:</b>\n\n{response.text}")
     except Exception as e:
         safe_edit(status_msg.chat.id, status_msg.message_id, f"❌ Ошибка: <code>{e}</code>")
 
@@ -479,7 +504,7 @@ def handle_callbacks(call):
             f"📊 <b>Состояние бота</b>\n\n"
             f"🟢 Статус: <b>В сети 24/7</b>\n"
             f"🎯 Отслеживание: {filter_status}\n"
-            f"💬 Сообщений в памяти: <b>{count} / 150</b>\n"
+            f"💬 Записей ДЗ в памяти: <b>{count} / 150</b>\n"
             f"🕒 Последняя запись: <code>{last_msg}</code>\n"
             f"📅 Расписание от: <code>{data.get('schedule_updated', '—')}</code>"
         )
@@ -490,14 +515,15 @@ def handle_callbacks(call):
             "❓ <b>Что я умею</b>\n\n"
             "• <code>/menu</code> — панель с кнопками\n"
             "• <code>/dz</code> — собрать домашку на завтра\n"
-            "• <code>/raspisanie</code> — ответь на <b>.xlsx</b> или фото, чтобы получить картинку расписания 10-2\n"
-            "• <code>/ask вопрос</code> — найти что угодно в чате\n"
+            "• <code>/raspisanie</code> — ответь на <b>.xlsx</b> или фото, чтобы получить таблицу расписания 10-2\n"
+            "• <code>/ask вопрос</code> — найти что угодно в базе\n"
             "• <code>/id</code> — ID текущей ветки\n\n"
-            "<i>👀 — запомнил текст | ⚡️ — распознал фото</i>"
+            "<i>💡 Чтобы я запомнил ДЗ, пиши через двоеточие (например: <code>алгебра: №55</code>). "
+            "👀 — запомнил текст | ⚡️ — распознал фото</i>"
         )
         safe_edit(chat_id, msg_id, text, reply_markup=back_kb())
 
-# === ПРОСЛУШИВАНИЕ ВЕТКИ ===
+# === ПРОСЛУШИВАНИЕ ВЕТКИ (ТОЛЬКО ДЗ С ДВОЕТОЧИЕМ И ФОТО) ===
 @bot.message_handler(content_types=["text", "photo"])
 def log_messages(message):
     if TARGET_THREAD_ID and str(message.message_thread_id) != str(TARGET_THREAD_ID):
@@ -505,21 +531,20 @@ def log_messages(message):
     if message.text and message.text.startswith("/"):
         return
 
-    text_content = message.text or message.caption or ""
-    is_photo = False
+    text_content = (message.text or message.caption or "").strip()
+    is_photo = bool(message.photo)
 
-    if message.photo:
-        is_photo = True
+    if not is_photo and ":" not in text_content:
+        return
+
+    if is_photo:
         try:
             file_info = bot.get_file(message.photo[-1].file_id)
             downloaded = bot.download_file(file_info.file_path)
-            resp = client.models.generate_content(
-                model=MODEL,
-                contents=[
-                    "Кратко и точно перепиши домашнее задание с этого фото (предмет, номера, страницы, суть). Без воды.",
-                    ai_types.Part.from_bytes(data=downloaded, mime_type="image/jpeg")
-                ]
-            )
+            resp = ask_gemini([
+                "Кратко и точно перепиши домашнее задание с этого фото (предмет, номера, страницы, суть). Без воды.",
+                ai_types.Part.from_bytes(data=downloaded, mime_type="image/jpeg")
+            ])
             text_content = f"{text_content} [С фото: {resp.text}]".strip()
         except Exception:
             text_content = f"{text_content} [Прикреплено фото]".strip()
@@ -552,7 +577,7 @@ def setup_commands():
         bot.set_my_commands([
             tg_types.BotCommand("menu", "Главное меню с кнопками"),
             tg_types.BotCommand("dz", "Собрать ДЗ на завтра"),
-            tg_types.BotCommand("ask", "Спросить ИИ по истории чата"),
+            tg_types.BotCommand("ask", "Спросить ИИ по базе ДЗ"),
             tg_types.BotCommand("raspisanie", "Обновить расписание (в ответ на .xlsx / фото)"),
             tg_types.BotCommand("id", "Узнать ID ветки"),
         ])
