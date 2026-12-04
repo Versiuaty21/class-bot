@@ -130,6 +130,8 @@ def get_subject_color(subject):
         return "#F49AC1"  # розовый
     if "физик" in s:
         return "#DFA33E"  # янтарно-золотой
+    if any(k in s for k in ("физ", "фк", "спорт")):
+        return "#B8E6C1"  # светло-зеленый (физра)
     if any(k in s for k in ("истор", "обществ")):
         return "#85ACEB"  # синий
     if any(k in s for k in ("русск", "литерат")):
@@ -146,12 +148,49 @@ def get_subject_color(subject):
         return "#D9DBDE"  # светло-серый
     if any(k in s for k in ("горизонт", "россия")):
         return "#FCF39E"  # нежно-желтый
-    if "физ" in s:
-        return "#B8E6C1"  # светло-зеленый
     return "#FFFFFF"
+
+# === ОЧИСТКА КАБИНЕТОВ ИЗ НАЗВАНИЙ ПРЕДМЕТОВ ===
+ROOM_IN_SUBJ_RE = re.compile(
+    r"^(.*?)\s+\(?(?:каб\.?\s*)?(\d{1,3}(?:[-/]\d{1,3})*(?:\s*[,/]\s*\d{1,3}(?:[-/]\d{1,3})*)*|с/з|спорт\.?\s*зал|зал|кк)\.?\)?$",
+    flags=re.IGNORECASE
+)
+
+def clean_schedule_json(schedule_json):
+    for d in schedule_json.get("days", []):
+        for les in d.get("lessons", []):
+            subj = str(les.get("subject") or "").strip()
+            room = str(les.get("room") or "").strip()
+            if subj in ("-", "—", "None", "null"):
+                subj = ""
+            if room in ("-", "—", "None", "null"):
+                room = ""
+
+            old_subj = subj
+            m = ROOM_IN_SUBJ_RE.match(subj)
+            if m:
+                clean_subj = m.group(1).strip(" ,;-")
+                extracted_room = m.group(2).strip()
+                if clean_subj:
+                    subj = clean_subj
+                    if not room or room.lower() == old_subj.lower() or clean_subj.lower() in room.lower():
+                        room = extracted_room
+
+            # Если в поле кабинета по ошибке скопировалось название предмета с номером
+            if room and subj and subj.lower() in room.lower():
+                m_room = ROOM_IN_SUBJ_RE.match(room)
+                if m_room:
+                    room = m_room.group(2).strip()
+                elif room.lower() == subj.lower():
+                    room = ""
+
+            les["subject"] = subj
+            les["room"] = room
+    return schedule_json
 
 # === ГЕНЕРАЦИЯ РАСПИСАНИЯ (ВЕРТИКАЛЬНЫЙ ЦВЕТНОЙ СТИЛЬ) ===
 def render_schedule_image(schedule_json, updated_str):
+    schedule_json = clean_schedule_json(schedule_json)
     days = schedule_json.get("days", [])
     if not days:
         return None
@@ -170,16 +209,15 @@ def render_schedule_image(schedule_json, updated_str):
     TEXT = "#0F172A"
     TEXT_MUTED = "#64748B"
 
-    # Ширины колонок: [День | № | Время | Предмет | Каб.]
     strip_w = 56
     num_w = 42
     time_w = 152
     subj_w = 354
     room_w = 100
-    card_w = strip_w + num_w + time_w + subj_w + room_w  # 704px
+    card_w = strip_w + num_w + time_w + subj_w + room_w
 
     pad_x = 28
-    width = card_w + pad_x * 2  # 760px
+    width = card_w + pad_x * 2
     header_h = 132
     row_h = 38
     gap_y = 14
@@ -195,7 +233,6 @@ def render_schedule_image(schedule_json, updated_str):
     img = Image.new("RGB", (width, height), BG)
     draw = ImageDraw.Draw(img)
 
-    # Шапка по центру
     title_txt = "Расписание уроков • 10-2"
     t_box = draw.textbbox((0, 0), title_txt, font=f_title)
     draw.text(((width - (t_box[2] - t_box[0])) // 2, 24), title_txt, font=f_title, fill=TEXT)
@@ -204,7 +241,6 @@ def render_schedule_image(schedule_json, updated_str):
     s_box = draw.textbbox((0, 0), sub_txt, font=f_sub)
     draw.text(((width - (s_box[2] - s_box[0])) // 2, 74), sub_txt, font=f_sub, fill=TEXT_MUTED)
 
-    # Подпись «Каб.» над правой колонкой
     cab_txt = "Каб."
     c_box = draw.textbbox((0, 0), cab_txt, font=f_hdr)
     cab_x = pad_x + strip_w + num_w + time_w + subj_w + (room_w - (c_box[2] - c_box[0])) // 2
@@ -215,10 +251,8 @@ def render_schedule_image(schedule_json, updated_str):
         card = Image.new("RGB", (card_w, card_h), BG)
         cd = ImageDraw.Draw(card)
 
-        # Левая полоса дня недели
         cd.rectangle([0, 0, strip_w, card_h], fill=STRIP_BG)
 
-        # Вертикальный текст дня недели (автоподбор размера шрифта под высоту блока)
         day_label = str(d.get("day", "День")).upper()
         day_font_size = 20
         f_day = load_font(bold_path, day_font_size)
@@ -254,16 +288,10 @@ def render_schedule_image(schedule_json, updated_str):
                 t_str = str(les.get("time", "")).strip()
                 subj = str(les.get("subject", "")).strip()
                 room = str(les.get("room", "")).strip()
-                if room in ("-", "—", "None", "null"):
-                    room = ""
-                if subj in ("-", "—", "None", "null"):
-                    subj = ""
 
-                # Цветная заливка ячейки предмета
                 subj_bg = get_subject_color(subj)
                 cd.rectangle([x_subj, ry, x_room, ry + row_h], fill=subj_bg)
 
-                # Номер урока
                 if num:
                     nb = cd.textbbox((0, 0), num, font=f_cell)
                     cd.text(
@@ -271,7 +299,6 @@ def render_schedule_image(schedule_json, updated_str):
                         num, font=f_cell, fill=TEXT
                     )
 
-                # Время
                 if t_str:
                     tb = cd.textbbox((0, 0), t_str, font=f_cell)
                     cd.text(
@@ -279,42 +306,44 @@ def render_schedule_image(schedule_json, updated_str):
                         t_str, font=f_cell, fill=TEXT
                     )
 
-                # Предмет (подгоняем длину, если очень длинный)
                 if subj:
+                    s_size = 19
                     s_font = f_cell
                     sb = cd.textbbox((0, 0), subj, font=s_font)
-                    if (sb[2] - sb[0]) > (subj_w - 22):
-                        s_font = load_font(reg_path, 16)
+                    while (sb[2] - sb[0]) > (subj_w - 22) and s_size > 13:
+                        s_size -= 1
+                        s_font = load_font(reg_path, s_size)
                         sb = cd.textbbox((0, 0), subj, font=s_font)
                     cd.text(
                         (x_subj + 12, ry + (row_h - (sb[3] - sb[1])) // 2 - sb[1]),
                         subj, font=s_font, fill=TEXT
                     )
 
-                # Кабинет
                 if room:
-                    rb = cd.textbbox((0, 0), room, font=f_bold)
+                    r_size = 19
+                    r_font = f_bold
+                    rb = cd.textbbox((0, 0), room, font=r_font)
+                    while (rb[2] - rb[0]) > (room_w - 10) and r_size > 12:
+                        r_size -= 1
+                        r_font = load_font(bold_path, r_size)
+                        rb = cd.textbbox((0, 0), room, font=r_font)
                     cd.text(
                         (x_room + (room_w - (rb[2] - rb[0])) // 2, ry + (row_h - (rb[3] - rb[1])) // 2 - rb[1]),
-                        room, font=f_bold, fill=TEXT
+                        room, font=r_font, fill=TEXT
                     )
 
-                # Тонкий разделитель строк (кроме цветного стыка одинаковых подряд, для чистоты)
                 if i > 0:
                     cd.line([(x_num, ry), (x_subj, ry)], fill=GRID, width=1)
                     cd.line([(x_room, ry), (card_w, ry)], fill=GRID, width=1)
 
-        # Вертикальные линии сетки
         for vx in (x_num, x_time, x_subj, x_room):
             cd.line([(vx, 0), (vx, card_h)], fill=BORDER if vx in (x_num, x_room) else GRID, width=1)
 
-        # Скругляем углы карточки через маску и вставляем на холст
         mask = Image.new("L", (card_w, card_h), 0)
         md = ImageDraw.Draw(mask)
         md.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=radius, fill=255)
         img.paste(card, (pad_x, y_cur), mask)
 
-        # Четкая внешняя рамка карточки
         draw.rounded_rectangle(
             [pad_x, y_cur, pad_x + card_w - 1, y_cur + card_h - 1],
             radius=radius, outline=BORDER, width=2
@@ -340,14 +369,39 @@ def json_to_schedule_text(schedule_json):
         lines.append("")
     return "\n".join(lines).strip()
 
+# === ЧТЕНИЕ EXCEL С РАСКРЫТИЕМ ОБЪЕДИНЕННЫХ ЯЧЕЕК ===
 def parse_xlsx_to_text(file_bytes):
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
     out = []
     for name in wb.sheetnames:
         ws = wb[name]
+        max_r = ws.max_row or 0
+        max_c = ws.max_column or 0
+        if max_r == 0 or max_c == 0:
+            continue
+
+        grid = [
+            [ws.cell(r, c).value for c in range(1, max_c + 1)]
+            for r in range(1, max_r + 1)
+        ]
+
+        # Заполняем объединенные ячейки, чтобы не пропадали физра и общие уроки
+        for m_range in ws.merged_cells.ranges:
+            val = ws.cell(m_range.min_row, m_range.min_col).value
+            if val is None:
+                continue
+            col_span = m_range.max_col - m_range.min_col + 1
+            if col_span > 6 and m_range.min_row == m_range.max_row:
+                continue
+            for r in range(m_range.min_row, m_range.max_row + 1):
+                for c in range(m_range.min_col, m_range.max_col + 1):
+                    grid[r - 1][c - 1] = val
+
         out.append(f"=== ЛИСТ: {name} ===")
-        for row in ws.iter_rows(values_only=True):
-            vals = [str(c).strip() if c is not None else "" for c in row]
+        for row in grid:
+            vals = [str(c).strip().replace("\n", " ") if c is not None else "" for c in row]
+            while vals and not vals[-1]:
+                vals.pop()
             if any(vals):
                 out.append(" | ".join(vals))
     return "\n".join(out)
@@ -601,7 +655,10 @@ def cmd_schedule(message):
     try:
         prompt = (
             "Извлеки расписание уроков ТОЛЬКО для класса 10-2 (игнорируй все остальные классы). "
-            "Сохраняй нулевые уроки (0) и пустые окна между/перед уроками, если они указаны в таблице (для окна оставляй subject и room пустыми \"\"). "
+            "ВАЖНЫЕ ПРАВИЛА:\n"
+            "1. Ничего не пропускай! Обязательно включай Физкультуру / Физ-ру / ФК (даже если она идет со спортзалом с/з или объединена с другим классом), нулевые уроки (0) и пустые окна между уроками (для окна оставляй subject и room пустыми \"\").\n"
+            "2. Если кабинет написан прямо внутри названия предмета (например: 'Англ. язык 26', 'ДОП Англ. язык 26', 'Английский язык 26/14', 'Физ-ра с/з', 'Информатика кк'), ОБЯЗАТЕЛЬНО вынеси кабинет в поле 'room', а из 'subject' его УДАЛИ! Пример: 'Англ. язык 26' -> subject: 'Англ. язык', room: '26'.\n"
+            "3. Если в ячейке кабинета продублирован предмет из-за объединения ячеек, в 'room' пиши только номер кабинета (или с/з, кк).\n"
             "Верни строго JSON без markdown-обертки в таком формате:\n"
             '{"period": "23–28 ноября", "days": [{"day": "Понедельник", "lessons": [{"num": "1", "time": "09.00 - 09.40", "subject": "Физика", "room": "26-1"}]}]}\n'
             "Поле period заполни, если в файле указаны даты недели (иначе оставь \"\"). "
@@ -640,7 +697,7 @@ def cmd_schedule(message):
             config=ai_types.GenerateContentConfig(response_mime_type="application/json")
         )
 
-        sched_json = json.loads(response.text)
+        sched_json = clean_schedule_json(json.loads(response.text))
         updated_str = now_local().strftime("%d.%m.%Y в %H:%M")
 
         safe_edit(status_msg.chat.id, status_msg.message_id, "🎨 <b>Шаг 3/3:</b> Рисую расписание...")
