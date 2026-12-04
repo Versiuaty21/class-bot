@@ -2,3 +2,4 @@ pyTelegramBotAPI
 google-genai
 flask
 Pillow
+openpyxl
