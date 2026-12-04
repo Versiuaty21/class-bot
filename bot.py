@@ -66,7 +66,6 @@ def load_data():
     data.setdefault("stats", {})
     data.setdefault("next_id", 1)
 
-    # Совместимость со старыми записями без id
     for m in data["messages"]:
         if "id" not in m:
             m["id"] = data["next_id"]
@@ -80,7 +79,7 @@ def save_data(data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 # === ШРИФТЫ С КИРИЛЛИЦЕЙ ===
-def get_fonts():
+def find_font_paths():
     reg_paths = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
@@ -114,120 +113,214 @@ def get_fonts():
         except Exception:
             bold = reg
 
-    def load(path, size):
-        try:
-            return ImageFont.truetype(path, size) if path else ImageFont.load_default()
-        except Exception:
-            return ImageFont.load_default()
+    return reg, bold
 
-    return {
-        "title": load(bold, 30),
-        "subtitle": load(reg, 17),
-        "day": load(bold, 20),
-        "th": load(bold, 16),
-        "cell": load(reg, 17),
-        "cell_bold": load(bold, 17),
-    }
+def load_font(path, size):
+    try:
+        return ImageFont.truetype(path, size) if path else ImageFont.load_default()
+    except Exception:
+        return ImageFont.load_default()
 
-# === ГЕНЕРАЦИЯ ТАБЛИЦЫ РАСПИСАНИЯ (СТИЛЬ EXCEL) ===
+# === ЦВЕТА ПРЕДМЕТОВ ===
+def get_subject_color(subject):
+    s = (subject or "").lower().strip()
+    if not s or s in ("-", "—"):
+        return "#FFFFFF"
+    if any(k in s for k in ("алгебр", "геометр", "вис", "вероятн", "математ")):
+        return "#F49AC1"  # розовый
+    if "физик" in s:
+        return "#DFA33E"  # янтарно-золотой
+    if any(k in s for k in ("истор", "обществ")):
+        return "#85ACEB"  # синий
+    if any(k in s for k in ("русск", "литерат")):
+        return "#F8C49E"  # персиковый
+    if any(k in s for k in ("обзр", "обж", "биолог")):
+        return "#8DE29B"  # мятно-зеленый
+    if "информат" in s:
+        return "#D096E8"  # сиреневый
+    if "хим" in s:
+        return "#9CA9B5"  # серо-стальной
+    if any(k in s for k in ("географ", "страновед")):
+        return "#9FD6F2"  # голубой
+    if any(k in s for k in ("англ", "иностр")):
+        return "#D9DBDE"  # светло-серый
+    if any(k in s for k in ("горизонт", "россия")):
+        return "#FCF39E"  # нежно-желтый
+    if "физ" in s:
+        return "#B8E6C1"  # светло-зеленый
+    return "#FFFFFF"
+
+# === ГЕНЕРАЦИЯ РАСПИСАНИЯ (ВЕРТИКАЛЬНЫЙ ЦВЕТНОЙ СТИЛЬ) ===
 def render_schedule_image(schedule_json, updated_str):
     days = schedule_json.get("days", [])
     if not days:
         return None
 
-    fonts = get_fonts()
+    reg_path, bold_path = find_font_paths()
+    f_title = load_font(bold_path, 38)
+    f_sub = load_font(reg_path, 20)
+    f_hdr = load_font(reg_path, 18)
+    f_cell = load_font(reg_path, 19)
+    f_bold = load_font(bold_path, 19)
 
     BG = "#FFFFFF"
-    BORDER = "#CBD5E1"
-    BORDER_DARK = "#94A3B8"
-    DAY_BG = "#E2E8F0"
-    TH_BG = "#F1F5F9"
-    ROW_ALT = "#F8FAFC"
+    STRIP_BG = "#CBD5E1"
+    BORDER = "#94A3B8"
+    GRID = "#E2E8F0"
     TEXT = "#0F172A"
-    TEXT_MUTED = "#475569"
+    TEXT_MUTED = "#64748B"
 
-    col_w = [48, 135, 340, 87]
-    table_w = sum(col_w)
+    # Ширины колонок: [День | № | Время | Предмет | Каб.]
+    strip_w = 56
+    num_w = 42
+    time_w = 152
+    subj_w = 354
+    room_w = 100
+    card_w = strip_w + num_w + time_w + subj_w + room_w  # 704px
 
-    cols = 2 if len(days) > 1 else 1
-    gap_x = 28
-    gap_y = 24
-    pad = 32
-    header_h = 92
-    day_h = 38
-    th_h = 32
-    row_h = 34
+    pad_x = 28
+    width = card_w + pad_x * 2  # 760px
+    header_h = 132
+    row_h = 38
+    gap_y = 14
+    radius = 14
 
-    width = pad * 2 + table_w * cols + gap_x * (cols - 1)
-
-    col_heights = [0] * cols
-    placements = []
+    day_heights = []
     for d in days:
         lessons = d.get("lessons", [])
-        h = day_h + th_h + max(1, len(lessons)) * row_h
-        col_idx = col_heights.index(min(col_heights))
-        placements.append((col_idx, col_heights[col_idx], h, d))
-        col_heights[col_idx] += h + gap_y
+        rows = max(1, len(lessons))
+        day_heights.append(rows * row_h)
 
-    height = header_h + max(col_heights) + pad
+    height = header_h + sum(day_heights) + gap_y * max(0, len(days) - 1) + 28
     img = Image.new("RGB", (width, height), BG)
     draw = ImageDraw.Draw(img)
 
-    draw.text((pad, 24), "Расписание уроков — 10-2", font=fonts["title"], fill=TEXT)
-    draw.text((pad, 62), f"Обновлено: {updated_str}", font=fonts["subtitle"], fill=TEXT_MUTED)
+    # Шапка по центру
+    title_txt = "Расписание уроков • 10-2"
+    t_box = draw.textbbox((0, 0), title_txt, font=f_title)
+    draw.text(((width - (t_box[2] - t_box[0])) // 2, 24), title_txt, font=f_title, fill=TEXT)
 
-    headers = ["№", "Время", "Предмет", "Каб."]
+    sub_txt = schedule_json.get("period") or f"Обновлено: {updated_str}"
+    s_box = draw.textbbox((0, 0), sub_txt, font=f_sub)
+    draw.text(((width - (s_box[2] - s_box[0])) // 2, 74), sub_txt, font=f_sub, fill=TEXT_MUTED)
 
-    for col_idx, y_off, tbl_h, d in placements:
-        x0 = pad + col_idx * (table_w + gap_x)
-        y0 = header_h + y_off
+    # Подпись «Каб.» над правой колонкой
+    cab_txt = "Каб."
+    c_box = draw.textbbox((0, 0), cab_txt, font=f_hdr)
+    cab_x = pad_x + strip_w + num_w + time_w + subj_w + (room_w - (c_box[2] - c_box[0])) // 2
+    draw.text((cab_x, header_h - 28), cab_txt, font=f_hdr, fill=TEXT_MUTED)
 
-        draw.rectangle([x0, y0, x0 + table_w, y0 + day_h], fill=DAY_BG, outline=BORDER_DARK, width=1)
-        draw.text((x0 + 12, y0 + 8), str(d.get("day", "День")).upper(), font=fonts["day"], fill=TEXT)
+    y_cur = header_h
+    for d, card_h in zip(days, day_heights):
+        card = Image.new("RGB", (card_w, card_h), BG)
+        cd = ImageDraw.Draw(card)
 
-        y_th = y0 + day_h
-        cx = x0
-        for w, title in zip(col_w, headers):
-            draw.rectangle([cx, y_th, cx + w, y_th + th_h], fill=TH_BG, outline=BORDER, width=1)
-            bbox = draw.textbbox((0, 0), title, font=fonts["th"])
-            tw = bbox[2] - bbox[0]
-            tx = cx + (w - tw) // 2 if title in ("№", "Каб.", "Время") else cx + 10
-            draw.text((tx, y_th + 7), title, font=fonts["th"], fill=TEXT_MUTED)
-            cx += w
+        # Левая полоса дня недели
+        cd.rectangle([0, 0, strip_w, card_h], fill=STRIP_BG)
+
+        # Вертикальный текст дня недели (автоподбор размера шрифта под высоту блока)
+        day_label = str(d.get("day", "День")).upper()
+        day_font_size = 20
+        f_day = load_font(bold_path, day_font_size)
+        d_box = cd.textbbox((0, 0), day_label, font=f_day)
+        while (d_box[2] - d_box[0]) > (card_h - 14) and day_font_size > 11:
+            day_font_size -= 1
+            f_day = load_font(bold_path, day_font_size)
+            d_box = cd.textbbox((0, 0), day_label, font=f_day)
+
+        txt_w = d_box[2] - d_box[0]
+        txt_h = d_box[3] - d_box[1]
+        txt_layer = Image.new("RGBA", (card_h, strip_w), (0, 0, 0, 0))
+        td = ImageDraw.Draw(txt_layer)
+        td.text(
+            ((card_h - txt_w) // 2 - d_box[0], (strip_w - txt_h) // 2 - d_box[1]),
+            day_label, font=f_day, fill=TEXT
+        )
+        rotated = txt_layer.rotate(90, expand=True)
+        card.paste(rotated, (0, 0), rotated)
 
         lessons = d.get("lessons", [])
+        x_num = strip_w
+        x_time = x_num + num_w
+        x_subj = x_time + time_w
+        x_room = x_subj + subj_w
+
         if not lessons:
-            y_r = y_th + th_h
-            draw.rectangle([x0, y_r, x0 + table_w, y_r + row_h], fill=BG, outline=BORDER, width=1)
-            draw.text((x0 + 12, y_r + 8), "Уроков нет", font=fonts["cell"], fill=TEXT_MUTED)
+            cd.text((x_subj + 14, (row_h - 20) // 2), "Уроков нет", font=f_cell, fill=TEXT_MUTED)
         else:
             for i, les in enumerate(lessons):
-                y_r = y_th + th_h + i * row_h
-                row_bg = ROW_ALT if i % 2 == 1 else BG
-
+                ry = i * row_h
                 num = str(les.get("num", i + 1)).strip()
                 t_str = str(les.get("time", "")).strip()
-                subj = str(les.get("subject", "—")).strip()
+                subj = str(les.get("subject", "")).strip()
                 room = str(les.get("room", "")).strip()
                 if room in ("-", "—", "None", "null"):
                     room = ""
-                if len(subj) > 33:
-                    subj = subj[:32] + "…"
+                if subj in ("-", "—", "None", "null"):
+                    subj = ""
 
-                vals = [num, t_str, subj, room]
-                cx = x0
-                for j, (w, val) in enumerate(zip(col_w, vals)):
-                    draw.rectangle([cx, y_r, cx + w, y_r + row_h], fill=row_bg, outline=BORDER, width=1)
-                    fnt = fonts["cell_bold"] if j in (0, 3) else fonts["cell"]
-                    color = TEXT_MUTED if j == 1 else TEXT
-                    if val:
-                        bbox = draw.textbbox((0, 0), val, font=fnt)
-                        tw = bbox[2] - bbox[0]
-                        tx = cx + (w - tw) // 2 if j in (0, 1, 3) else cx + 10
-                        draw.text((tx, y_r + 7), val, font=fnt, fill=color)
-                    cx += w
+                # Цветная заливка ячейки предмета
+                subj_bg = get_subject_color(subj)
+                cd.rectangle([x_subj, ry, x_room, ry + row_h], fill=subj_bg)
 
-        draw.rectangle([x0, y0, x0 + table_w, y0 + tbl_h], outline=BORDER_DARK, width=2)
+                # Номер урока
+                if num:
+                    nb = cd.textbbox((0, 0), num, font=f_cell)
+                    cd.text(
+                        (x_num + (num_w - (nb[2] - nb[0])) // 2, ry + (row_h - (nb[3] - nb[1])) // 2 - nb[1]),
+                        num, font=f_cell, fill=TEXT
+                    )
+
+                # Время
+                if t_str:
+                    tb = cd.textbbox((0, 0), t_str, font=f_cell)
+                    cd.text(
+                        (x_time + (time_w - (tb[2] - tb[0])) // 2, ry + (row_h - (tb[3] - tb[1])) // 2 - tb[1]),
+                        t_str, font=f_cell, fill=TEXT
+                    )
+
+                # Предмет (подгоняем длину, если очень длинный)
+                if subj:
+                    s_font = f_cell
+                    sb = cd.textbbox((0, 0), subj, font=s_font)
+                    if (sb[2] - sb[0]) > (subj_w - 22):
+                        s_font = load_font(reg_path, 16)
+                        sb = cd.textbbox((0, 0), subj, font=s_font)
+                    cd.text(
+                        (x_subj + 12, ry + (row_h - (sb[3] - sb[1])) // 2 - sb[1]),
+                        subj, font=s_font, fill=TEXT
+                    )
+
+                # Кабинет
+                if room:
+                    rb = cd.textbbox((0, 0), room, font=f_bold)
+                    cd.text(
+                        (x_room + (room_w - (rb[2] - rb[0])) // 2, ry + (row_h - (rb[3] - rb[1])) // 2 - rb[1]),
+                        room, font=f_bold, fill=TEXT
+                    )
+
+                # Тонкий разделитель строк (кроме цветного стыка одинаковых подряд, для чистоты)
+                if i > 0:
+                    cd.line([(x_num, ry), (x_subj, ry)], fill=GRID, width=1)
+                    cd.line([(x_room, ry), (card_w, ry)], fill=GRID, width=1)
+
+        # Вертикальные линии сетки
+        for vx in (x_num, x_time, x_subj, x_room):
+            cd.line([(vx, 0), (vx, card_h)], fill=BORDER if vx in (x_num, x_room) else GRID, width=1)
+
+        # Скругляем углы карточки через маску и вставляем на холст
+        mask = Image.new("L", (card_w, card_h), 0)
+        md = ImageDraw.Draw(mask)
+        md.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=radius, fill=255)
+        img.paste(card, (pad_x, y_cur), mask)
+
+        # Четкая внешняя рамка карточки
+        draw.rounded_rectangle(
+            [pad_x, y_cur, pad_x + card_w - 1, y_cur + card_h - 1],
+            radius=radius, outline=BORDER, width=2
+        )
+
+        y_cur += card_h + gap_y
 
     img.save(SCHED_IMG, format="PNG")
     return SCHED_IMG
@@ -237,8 +330,10 @@ def json_to_schedule_text(schedule_json):
     for d in schedule_json.get("days", []):
         lines.append(f"📅 <b>{d.get('day', '')}</b>")
         for i, les in enumerate(d.get("lessons", []), 1):
+            subj = (les.get("subject") or "").strip()
+            if not subj:
+                continue
             num = les.get("num", i)
-            subj = les.get("subject", "—")
             t_str = f" ({les['time']})" if les.get("time") else ""
             room = f" — каб. {les['room']}" if les.get("room") else ""
             lines.append(f"{num}. {subj}{t_str}{room}")
@@ -360,14 +455,12 @@ def run_homework_flow(chat_id, msg_id):
 
     now = now_local()
     target_day = now + timedelta(days=1)
-    # Если завтра воскресенье и в расписании его нет — берем понедельник
     if target_day.weekday() == 6 and "воскресенье" not in data["schedule"].lower():
         target_day = target_day + timedelta(days=1)
 
     today_str = f"{now.strftime('%d.%m.%Y')} ({DAYS_RU[now.weekday()]})"
     target_str = f"{target_day.strftime('%d.%m.%Y')} ({DAYS_RU[target_day.weekday()]})"
 
-    # Оставляем записи не старше 14 дней, чтобы древнее ДЗ не путало модель
     cutoff = (now - timedelta(days=14)).date()
     fresh_msgs = []
     for m in data["messages"]:
@@ -432,7 +525,6 @@ def run_homework_flow(chat_id, msg_id):
         response = ask_gemini(prompt)
         raw_text = response.text.strip()
 
-        # Извлекаем ID фоток из последней строки и убираем техническую строку из ответа
         photo_ids = []
         match = re.search(r"PHOTOS:\s*([^\n]+)", raw_text, flags=re.IGNORECASE)
         if match:
@@ -444,7 +536,6 @@ def run_homework_flow(chat_id, msg_id):
         header = f"📚 <b>Домашка на {DAYS_RU[target_day.weekday()]} ({target_day.strftime('%d.%m')})</b>\n\n"
         kb = tg_types.InlineKeyboardMarkup()
         if photo_ids:
-            # Убираем дубликаты, макс 10 фото в альбоме Telegram
             unique_ids = list(dict.fromkeys(photo_ids))[:10]
             kb.add(
                 tg_types.InlineKeyboardButton(
@@ -510,9 +601,11 @@ def cmd_schedule(message):
     try:
         prompt = (
             "Извлеки расписание уроков ТОЛЬКО для класса 10-2 (игнорируй все остальные классы). "
+            "Сохраняй нулевые уроки (0) и пустые окна между/перед уроками, если они указаны в таблице (для окна оставляй subject и room пустыми \"\"). "
             "Верни строго JSON без markdown-обертки в таком формате:\n"
-            '{"days": [{"day": "Понедельник", "lessons": [{"num": "1", "time": "08:30-09:15", "subject": "Алгебра", "room": "305"}]}]}\n'
-            "Если времени или кабинета нет — оставляй пустую строку \"\"."
+            '{"period": "23–28 ноября", "days": [{"day": "Понедельник", "lessons": [{"num": "1", "time": "09.00 - 09.40", "subject": "Физика", "room": "26-1"}]}]}\n'
+            "Поле period заполни, если в файле указаны даты недели (иначе оставь \"\"). "
+            "Время оформляй с пробелами вокруг дефиса (например 08.30 - 09.10)."
         )
         contents = [prompt]
 
@@ -550,7 +643,7 @@ def cmd_schedule(message):
         sched_json = json.loads(response.text)
         updated_str = now_local().strftime("%d.%m.%Y в %H:%M")
 
-        safe_edit(status_msg.chat.id, status_msg.message_id, "📊 <b>Шаг 3/3:</b> Рисую таблицу расписания...")
+        safe_edit(status_msg.chat.id, status_msg.message_id, "🎨 <b>Шаг 3/3:</b> Рисую расписание...")
         img_path = render_schedule_image(sched_json, updated_str)
 
         data = load_data()
@@ -738,7 +831,6 @@ def log_messages(message):
     author_name = message.from_user.first_name or "Ученик"
     uid = str(message.from_user.id)
 
-    # Сохраняем запись с ID, полной датой и file_id фото
     data["messages"].append({
         "id": data["next_id"],
         "date": f"{now.strftime('%d.%m')} ({DAYS_RU[now.weekday()][:2]}) {now.strftime('%H:%M')}",
@@ -749,7 +841,6 @@ def log_messages(message):
     })
     data["next_id"] += 1
 
-    # Обновляем топ класса
     user_stat = data["stats"].get(uid, {"name": author_name, "count": 0})
     user_stat["name"] = author_name
     user_stat["count"] += 1
