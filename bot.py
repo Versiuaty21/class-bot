@@ -26,6 +26,21 @@ GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "").strip()
 GITHUB_FILE = "data.json"
 
+# Монетизация и админка
+ADMIN_IDS = {
+    int(x.strip()) for x in os.environ.get("ADMIN_ID", "").split(",")
+    if x.strip().isdigit()
+}
+OWNER_CONTACT = os.environ.get("OWNER_CONTACT", "").strip()  # например: @username
+PAYWALL_ENABLED = os.environ.get("PAYWALL_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+TRIAL_DAYS = 14
+
+TARIFFS = {
+    "1m": {"name": "1 месяц", "price": "199 ₽", "days": 30, "per_student": "~8 ₽/чел", "badge": "💳"},
+    "3m": {"name": "Четверть (3 мес.)", "price": "490 ₽", "days": 90, "per_student": "~6,5 ₽/чел", "badge": "🔥"},
+    "9m": {"name": "Учебный год (9 мес.)", "price": "1 190 ₽", "days": 270, "per_student": "~5 ₽/чел", "badge": "👑"},
+}
+
 TZ = timezone(timedelta(hours=int(os.environ.get("TZ_OFFSET", 4))))
 TZ_MSK = timezone(timedelta(hours=3))
 
@@ -36,7 +51,7 @@ DATA_FILE = "data.json"
 
 DATA_LOCK = threading.RLock()
 MEDIA_GROUP_CAPTIONS = {}
-AWAITING_CLASS = {}  # (chat_id, user_id) -> timestamp
+AWAITING_CLASS = {}
 BOT_USERNAME = ""
 
 GH_SYNC_EVENT = threading.Event()
@@ -48,7 +63,7 @@ DAYS_RU = [
     "Четверг", "Пятница", "Суббота", "Воскресенье"
 ]
 
-AUTO_HOURS_CYCLE = [14, 16, 18, 20, None]  # часы по МСК (None = выкл)
+AUTO_HOURS_CYCLE = [14, 16, 18, 20, None]
 
 TEST_KEYWORDS = (
     "контрольн", "к/р", " кр", "самост", "с/р", " ср",
@@ -167,12 +182,16 @@ def github_sync_worker():
         GH_SYNC_EVENT.clear()
         push_to_github()
 
-# === МУЛЬТИЧАТОВАЯ БАЗА ДАННЫХ ===
+# === МУЛЬТИЧАТОВАЯ БАЗА И ПОДПИСКИ ===
 def default_chat_dict(class_name="", thread_id=None, configured=False):
+    trial_end = (now_local().date() + timedelta(days=TRIAL_DAYS)).strftime("%Y-%m-%d")
     return {
         "class_name": class_name,
         "thread_id": thread_id,
         "configured": configured,
+        "admin_only_edit": False,
+        "trial_until": trial_end,
+        "pro_until": None,
         "auto_dz_hour_msk": 14,
         "schedule": "Расписание пока не загружено.",
         "schedule_json": None,
@@ -199,7 +218,6 @@ def load_data():
         else:
             data = {}
 
-        # Автомиграция со старого одночатового формата
         if "chats" not in data:
             chats = {}
             old_cid = data.get("chat_id") or (int(LEGACY_CHAT_ID) if LEGACY_CHAT_ID.lstrip("-").isdigit() else None)
@@ -260,6 +278,62 @@ def get_chat(data, chat_id):
             m["id"] = c["next_id"]
             c["next_id"] += 1
     return c
+
+def get_plan_status(c):
+    today = now_local().date()
+    pro_until = c.get("pro_until")
+    if pro_until:
+        try:
+            d = datetime.strptime(pro_until, "%Y-%m-%d").date()
+            if d >= today:
+                return "pro", (d - today).days, d.strftime("%d.%m.%Y")
+        except Exception:
+            pass
+
+    trial_until = c.get("trial_until")
+    if trial_until:
+        try:
+            d = datetime.strptime(trial_until, "%Y-%m-%d").date()
+            if d >= today:
+                return "trial", (d - today).days, d.strftime("%d.%m.%Y")
+        except Exception:
+            pass
+
+    return "free", 0, "—"
+
+def has_pro_access(c):
+    if not PAYWALL_ENABLED:
+        return True
+    status, _, _ = get_plan_status(c)
+    return status in ("pro", "trial")
+
+def grant_pro_days(c, days):
+    today = now_local().date()
+    base = today
+    if c.get("pro_until"):
+        try:
+            cur = datetime.strptime(c["pro_until"], "%Y-%m-%d").date()
+            if cur > today:
+                base = cur
+        except Exception:
+            pass
+    new_end = base + timedelta(days=days)
+    c["pro_until"] = new_end.strftime("%Y-%m-%d")
+    return new_end.strftime("%d.%m.%Y")
+
+def is_bot_owner(user_id):
+    return user_id in ADMIN_IDS
+
+def can_edit_chat(chat_id, user_id, c):
+    if not c.get("admin_only_edit"):
+        return True
+    if is_bot_owner(user_id):
+        return True
+    try:
+        member = bot.get_chat_member(chat_id, user_id)
+        return member.status in ("creator", "administrator")
+    except Exception:
+        return True
 
 def sched_img_path(chat_id):
     return f"schedule_{abs(int(chat_id))}.png"
@@ -441,8 +515,8 @@ def clean_schedule_json(schedule_json):
             les["room"] = room
     return schedule_json
 
-# === ГЕНЕРАЦИЯ РАСПИСАНИЯ (ВЕРТИКАЛЬНЫЙ ЦВЕТНОЙ СТИЛЬ) ===
-def render_schedule_image(schedule_json, updated_str, class_name, out_path):
+# === ГЕНЕРАЦИЯ РАСПИСАНИЯ (С ВОДЯНЫМ ЗНАКОМ ДЛЯ FREE/TRIAL) ===
+def render_schedule_image(schedule_json, updated_str, class_name, out_path, show_watermark=False):
     if not schedule_json:
         return None
     schedule_json = clean_schedule_json(schedule_json)
@@ -456,6 +530,7 @@ def render_schedule_image(schedule_json, updated_str, class_name, out_path):
     f_hdr = load_font(reg_path, 18)
     f_cell = load_font(reg_path, 19)
     f_bold = load_font(bold_path, 19)
+    f_wm = load_font(reg_path, 15)
 
     BG = "#FFFFFF"
     STRIP_BG = "#CBD5E1"
@@ -477,9 +552,10 @@ def render_schedule_image(schedule_json, updated_str, class_name, out_path):
     row_h = 38
     gap_y = 14
     radius = 14
+    wm_h = 28 if (show_watermark and BOT_USERNAME) else 0
 
     day_heights = [max(1, len(d.get("lessons", []))) * row_h for d in days]
-    height = header_h + sum(day_heights) + gap_y * max(0, len(days) - 1) + 28
+    height = header_h + sum(day_heights) + gap_y * max(0, len(days) - 1) + 28 + wm_h
     img = Image.new("RGB", (width, height), BG)
     draw = ImageDraw.Draw(img)
 
@@ -600,6 +676,11 @@ def render_schedule_image(schedule_json, updated_str, class_name, out_path):
 
         y_cur += card_h + gap_y
 
+    if wm_h:
+        wm_txt = f"Сделано в боте @{BOT_USERNAME}"
+        wb = draw.textbbox((0, 0), wm_txt, font=f_wm)
+        draw.text(((width - (wb[2] - wb[0])) // 2, height - 30), wm_txt, font=f_wm, fill="#94A3B8")
+
     img.save(out_path, format="PNG")
     return out_path
 
@@ -693,6 +774,119 @@ def plural_days(n):
         return f"{n} дня"
     return f"{n} дней"
 
+# === ЭКРАНЫ МОНЕТИЗАЦИИ И ТАРИФОВ ===
+def paywall_view(feature_name="эта функция"):
+    text = (
+        f"🔒 <b>Доступно в Pro-подписке класса</b>\n\n"
+        f"<blockquote>"
+        f"Пробный период завершился. Чтобы использовать <b>{html.escape(feature_name)}</b>, "
+        f"подключите Pro сразу на весь чат — это всего <b>~7 ₽ с ученика</b> в месяц."
+        f"</blockquote>\n\n"
+        f"<b>Что открывается в Pro:</b>\n"
+        f"• Авто-таблица расписания из Excel без водяного знака\n"
+        f"• Распознавание фото и кнопка «📎 Фото к ДЗ»\n"
+        f"• Ежедневная авто-сводка в чат\n"
+        f"• ДЗ на «Послезавтра» и «Неделю» + чек-лист в ЛС\n"
+        f"• Трекер контрольных и ИИ-поиск <code>/ask</code>"
+    )
+    kb = tg_types.InlineKeyboardMarkup()
+    kb.row(tg_types.InlineKeyboardButton("💎 Выбрать тариф (от 199 ₽)", callback_data="pro:menu"))
+    kb.row(tg_types.InlineKeyboardButton("⬅️ В меню", callback_data="act_menu"))
+    return text, kb
+
+def group_pro_view(c, chat_id):
+    status, days_left, until_str = get_plan_status(c)
+    cls = html.escape(c.get("class_name") or "чат")
+
+    if status == "pro":
+        st_line = f"💎 <b>Pro активен</b> до <code>{until_str}</code> <i>(осталось {plural_days(days_left)})</i>"
+    elif status == "trial":
+        st_line = f"🎁 <b>Пробный Pro</b> до <code>{until_str}</code> <i>(осталось {plural_days(days_left)})</i>"
+    else:
+        st_line = "⚪️ <b>Базовый (Free)</b> · пробный период завершен"
+
+    mode_note = "\n<i>🧪 Сейчас включен тестовый режим — можно проверять кнопки оплаты.</i>" if not PAYWALL_ENABLED else ""
+
+    text = (
+        f"💎 <b>Pro-подписка · {cls}</b>\n\n"
+        f"<blockquote>{st_line}\n"
+        f"ID чата для оплаты: <code>{chat_id}</code></blockquote>\n\n"
+        f"<b>Одна подписка открывает Pro для всех учеников чата:</b>\n"
+        f"• Расписание картинкой из Excel <i>(без водяного знака)</i>\n"
+        f"• Распознавание и прикрепление фото к ДЗ\n"
+        f"• Авто-сводка каждый день + трекер контрольных\n"
+        f"• ДЗ на неделю вперед, чек-листы в ЛС и <code>/ask</code>{mode_note}"
+    )
+
+    kb = tg_types.InlineKeyboardMarkup()
+    for code, t in TARIFFS.items():
+        kb.row(tg_types.InlineKeyboardButton(
+            f"{t['badge']} {t['name']} — {t['price']} ({t['per_student']})",
+            callback_data=f"pro:buy:{code}"
+        ))
+    kb.row(tg_types.InlineKeyboardButton("🔒 Предпросмотр блокировки (тест)", callback_data="pro:lockpreview"))
+    kb.row(tg_types.InlineKeyboardButton("⬅️ В меню", callback_data="act_menu"))
+    return text, kb
+
+def checkout_view(code, chat_id, c):
+    t = TARIFFS.get(code, TARIFFS["1m"])
+    cls = html.escape(c.get("class_name") or "ваш класс")
+    contact_str = f"<b>{html.escape(OWNER_CONTACT)}</b>" if OWNER_CONTACT else "создателю бота"
+
+    text = (
+        f"{t['badge']} <b>Оформление Pro · {t['name']}</b>\n\n"
+        f"<blockquote>"
+        f"🏫 Класс: <b>{cls}</b>\n"
+        f"⏳ Срок: <b>{t['days']} дней</b>\n"
+        f"💰 Сумма: <b>{t['price']}</b> <i>({t['per_student']} при классе 25 чел.)</i>\n"
+        f"🆔 ID чата: <code>{chat_id}</code>"
+        f"</blockquote>\n\n"
+        f"<b>Как подключить:</b>\n"
+        f"Напиши {contact_str} и отправь ID чата <code>{chat_id}</code> — "
+        f"после оплаты Pro включится для всего класса за 1 минуту."
+    )
+
+    kb = tg_types.InlineKeyboardMarkup()
+    if OWNER_CONTACT.startswith("@"):
+        kb.row(tg_types.InlineKeyboardButton(
+            f"📩 Написать {OWNER_CONTACT}",
+            url=f"https://t.me/{OWNER_CONTACT.lstrip('@')}"
+        ))
+    if not PAYWALL_ENABLED:
+        kb.row(tg_types.InlineKeyboardButton(
+            f"🧪 Тест: имитировать оплату (+{t['days']} дн.)",
+            callback_data=f"pro:testpay:{code}"
+        ))
+    kb.row(tg_types.InlineKeyboardButton("⬅️ К тарифам", callback_data="pro:menu"))
+    return text, kb
+
+def dm_tariffs_view():
+    text = (
+        "💎 <b>Тарифы для школьных чатов</b>\n\n"
+        "<blockquote>Каждому новому классу даётся <b>14 дней полного Pro бесплатно</b>, "
+        "чтобы спокойно всё протестировать.</blockquote>\n\n"
+        "<b>Стоимость на весь класс (не на одного ученика):</b>\n"
+        "• 💳 <b>1 месяц</b> — <b>199 ₽</b> <i>(~8 ₽ с человека)</i>\n"
+        "• 🔥 <b>Четверть (3 мес.)</b> — <b>490 ₽</b> <i>(выгода 18%)</i>\n"
+        "• 👑 <b>Учебный год (9 мес.)</b> — <b>1 190 ₽</b> <i>(выгода 33%)</i>\n\n"
+        "<b>В базовом (Free) всегда бесплатно:</b>\n"
+        "Текстовое ДЗ на завтра, база заданий и топ класса.\n\n"
+        "<b>В Pro открываются:</b>\n"
+        "Расписание из Excel без водяного знака, чтение фото доски, "
+        "авто-сводка каждый день, трекер контрольных, неделя вперед, чек-листы в ЛС и <code>/ask</code>."
+    )
+    kb = tg_types.InlineKeyboardMarkup()
+    url = add_to_group_url()
+    if url:
+        kb.row(tg_types.InlineKeyboardButton("🎁 Подключить 14 дней бесплатно", url=url))
+    if OWNER_CONTACT.startswith("@"):
+        kb.row(tg_types.InlineKeyboardButton(
+            f"💬 Вопрос по оплате ({OWNER_CONTACT})",
+            url=f"https://t.me/{OWNER_CONTACT.lstrip('@')}"
+        ))
+    kb.row(tg_types.InlineKeyboardButton("⬅️ Главная", callback_data="dm_info:home"))
+    return text, kb
+
 # === ЭСТЕТИЧНЫЙ ИНТЕРФЕЙС В ЛИЧКЕ (DM) ===
 def dm_home_view():
     text = (
@@ -713,9 +907,12 @@ def dm_home_view():
         kb.row(tg_types.InlineKeyboardButton("➕ Добавить в чат класса", url=url))
     kb.row(
         tg_types.InlineKeyboardButton("✨ Возможности", callback_data="dm_info:features"),
-        tg_types.InlineKeyboardButton("📖 Подробный гайд", callback_data="dm_info:guide")
+        tg_types.InlineKeyboardButton("💎 Тарифы", callback_data="dm_info:tariffs")
     )
-    kb.row(tg_types.InlineKeyboardButton("✅ Мои чек-листы ДЗ", callback_data="dm_info:checklists"))
+    kb.row(
+        tg_types.InlineKeyboardButton("📖 Гайд", callback_data="dm_info:guide"),
+        tg_types.InlineKeyboardButton("✅ Мои чек-листы", callback_data="dm_info:checklists")
+    )
     return text, kb
 
 def dm_features_view():
@@ -742,7 +939,7 @@ def dm_features_view():
     if url:
         kb.row(tg_types.InlineKeyboardButton("➕ Добавить в чат класса", url=url))
     kb.row(
-        tg_types.InlineKeyboardButton("📖 Гайд по запуску", callback_data="dm_info:guide"),
+        tg_types.InlineKeyboardButton("💎 Тарифы", callback_data="dm_info:tariffs"),
         tg_types.InlineKeyboardButton("⬅️ Главная", callback_data="dm_info:home")
     )
     return text, kb
@@ -769,7 +966,7 @@ def dm_guide_view():
     if url:
         kb.row(tg_types.InlineKeyboardButton("➕ Добавить в чат класса", url=url))
     kb.row(
-        tg_types.InlineKeyboardButton("✨ Возможности", callback_data="dm_info:features"),
+        tg_types.InlineKeyboardButton("💎 Тарифы", callback_data="dm_info:tariffs"),
         tg_types.InlineKeyboardButton("⬅️ Главная", callback_data="dm_info:home")
     )
     return text, kb
@@ -814,6 +1011,14 @@ def group_menu_view(c):
     h_msk = c.get("auto_dz_hour_msk")
     auto_str = f"{h_msk:02d}:00 МСК" if h_msk is not None else "выкл"
 
+    status, days_left, _ = get_plan_status(c)
+    if status == "pro":
+        plan_badge = f"💎 Pro ({days_left} дн.)"
+    elif status == "trial":
+        plan_badge = f"🎁 Триал ({days_left} дн.)"
+    else:
+        plan_badge = "⚪️ Free"
+
     if not c.get("class_name"):
         hint = (
             "<blockquote>⚠️ <b>Класс еще не настроен.</b>\n"
@@ -823,7 +1028,7 @@ def group_menu_view(c):
         hint = (
             f"<blockquote>"
             f"📚 Записей ДЗ: <b>{cnt}</b>  ·  📝 К/р: <b>{tests_cnt}</b>\n"
-            f"⏰ Авто-сводка: <b>{auto_str}</b>  ·  📅 Расписание: <i>{c.get('schedule_updated', '—')}</i>"
+            f"⏰ Сводка: <b>{auto_str}</b>  ·  {plan_badge}"
             f"</blockquote>"
         )
 
@@ -844,11 +1049,11 @@ def group_menu_view(c):
     )
     kb.add(
         tg_types.InlineKeyboardButton("🏆 Топ класса", callback_data="act_top"),
-        tg_types.InlineKeyboardButton("⚙️ Настройки", callback_data="setup:open")
+        tg_types.InlineKeyboardButton("💎 Pro / Тарифы", callback_data="pro:menu")
     )
     kb.add(
-        tg_types.InlineKeyboardButton("📊 Статус", callback_data="act_status"),
-        tg_types.InlineKeyboardButton("❓ Помощь", callback_data="act_help")
+        tg_types.InlineKeyboardButton("⚙️ Настройки", callback_data="setup:open"),
+        tg_types.InlineKeyboardButton("📊 Статус", callback_data="act_status")
     )
     return text, kb
 
@@ -860,19 +1065,18 @@ def back_kb():
 def setup_view(c, current_thread_id=None):
     cls = html.escape(c.get("class_name") or "не задан")
     tid = c.get("thread_id")
-    if tid:
-        scope_str = f"только ветка <code>{tid}</code>"
-    else:
-        scope_str = "весь чат"
+    scope_str = f"только ветка <code>{tid}</code>" if tid else "весь чат"
     h_msk = c.get("auto_dz_hour_msk")
     auto_str = f"ежедневно в {h_msk:02d}:00 МСК" if h_msk is not None else "выключена"
+    adm_str = "только админы чата" if c.get("admin_only_edit") else "все участники"
 
     text = (
         f"⚙️ <b>Настройка бота для чата</b>\n\n"
         f"<blockquote>"
         f"🏫 <b>Класс:</b> {cls}\n"
         f"📍 <b>Отслеживание ДЗ:</b> {scope_str}\n"
-        f"⏰ <b>Авто-сводка:</b> {auto_str}"
+        f"⏰ <b>Авто-сводка:</b> {auto_str}\n"
+        f"🛡 <b>Настройки и удаление:</b> {adm_str}"
         f"</blockquote>\n\n"
         f"<i>Быстрая настройка одной командой:</i> <code>/setup 10-2</code>"
     )
@@ -889,6 +1093,9 @@ def setup_view(c, current_thread_id=None):
 
     auto_btn = f"⏰ Авто-сводка: {h_msk:02d}:00 МСК" if h_msk is not None else "⏰ Авто-сводка: Выкл"
     kb.row(tg_types.InlineKeyboardButton(auto_btn, callback_data="setup:auto"))
+
+    adm_btn = "🛡 Защита: Только админы ✅" if c.get("admin_only_edit") else "🛡 Защита: Все участники"
+    kb.row(tg_types.InlineKeyboardButton(adm_btn, callback_data="setup:adm"))
     kb.row(tg_types.InlineKeyboardButton("✅ Готово · В меню", callback_data="act_menu"))
     return text, kb
 
@@ -1009,6 +1216,8 @@ def extract_test_async(text_content, chat_id, msg_id):
     try:
         data = load_data()
         c = get_chat(data, chat_id)
+        if not has_pro_access(c):
+            return
         now = now_local()
         prompt = f"""
 Сегодня: {now.strftime('%Y-%m-%d')} ({DAYS_RU[now.weekday()]}).
@@ -1119,7 +1328,7 @@ def render_checklist_view(chk_id, chk):
 
     return "\n".join(lines), kb
 
-# === СБОРКА ДЗ (ЗАВТРА / ПОСЛЕЗАВТРА / НЕДЕЛЯ + ССЫЛКИ + ЧЕК-ЛИСТ) ===
+# === СБОРКА ДЗ ===
 def get_school_days_ahead(schedule_text, base_dt):
     has_sun = "воскресенье" in (schedule_text or "").lower()
     days = []
@@ -1134,6 +1343,7 @@ def get_school_days_ahead(schedule_text, base_dt):
 def build_homework_summary(data, chat_id, mode="1", is_auto=False):
     c = get_chat(data, chat_id)
     cls = c.get("class_name") or "класса"
+    pro_ok = has_pro_access(c)
     now = now_local()
     school_days = get_school_days_ahead(c["schedule"], now)
     today_str = f"{now.strftime('%d.%m.%Y')} ({DAYS_RU[now.weekday()]})"
@@ -1283,7 +1493,7 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
         raw_pids = res.get("photo_ids", [])
 
     sum_id = None
-    if checklist_items:
+    if checklist_items and pro_ok:
         data = load_data()
         sum_id = str(data["next_sum_id"])
         data["next_sum_id"] += 1
@@ -1294,7 +1504,7 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
         save_data(data)
 
     valid_photo_msg_ids = {str(m["id"]) for m in fresh_msgs if m.get("photo_id")}
-    photo_ids = [str(p) for p in raw_pids if str(p) in valid_photo_msg_ids]
+    photo_ids = [str(p) for p in raw_pids if str(p) in valid_photo_msg_ids] if pro_ok else []
 
     kb = tg_types.InlineKeyboardMarkup()
     kb.row(
@@ -1330,6 +1540,12 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
 def run_homework_flow(chat_id, msg_id, mode="1"):
     data = load_data()
     c = get_chat(data, chat_id)
+
+    if mode in ("2", "week") and not has_pro_access(c):
+        text, kb = paywall_view("просмотр ДЗ на несколько дней вперед")
+        safe_edit(chat_id, msg_id, text, reply_markup=kb)
+        return
+
     if not c["messages"]:
         safe_edit(
             chat_id, msg_id,
@@ -1352,7 +1568,7 @@ def run_homework_flow(chat_id, msg_id, mode="1"):
     except Exception as e:
         safe_edit(chat_id, msg_id, f"❌ <b>Ошибка ИИ:</b>\n<code>{html.escape(str(e))}</code>", reply_markup=back_kb())
 
-# === АВТО-СВОДКА ДЛЯ ВСЕХ ЧАТОВ ===
+# === АВТО-СВОДКА ДЛЯ ВСЕХ ЧАТОВ (С ПАУЗОЙ ОТ ЛИМИТОВ) ===
 def auto_dz_loop():
     while True:
         try:
@@ -1361,6 +1577,8 @@ def auto_dz_loop():
             data = load_data()
 
             for cid, c in list(data.get("chats", {}).items()):
+                if not has_pro_access(c):
+                    continue
                 h_msk = c.get("auto_dz_hour_msk")
                 if h_msk is None:
                     continue
@@ -1391,6 +1609,7 @@ def auto_dz_loop():
                         get_chat(fresh_data, cid)["last_auto_dz"] = today_msk
                         save_data(fresh_data)
                         safe_pin(int(cid), sent.message_id, "last_pinned_dz_id")
+                        time.sleep(3)
                 except Exception as e:
                     print(f"Auto-DZ error for chat {cid}: {e}")
         except Exception as e:
@@ -1413,8 +1632,8 @@ def on_added_to_group(update):
             text = (
                 "✦ <b>Привет! Я ИИ-ассистент вашего класса</b>\n\n"
                 "<blockquote>"
-                "Умею делать красивую таблицу расписания из школьного Excel, "
-                "собирать актуальное ДЗ без флуда, ловить контрольные и присылать личные чек-листы."
+                f"Вам активирован <b>бесплатный Pro-триал на {TRIAL_DAYS} дней</b>: "
+                "таблица расписания из Excel, умная сборка ДЗ, фото, контрольные и авто-сводка."
                 "</blockquote>\n\n"
                 "<b>Настройка за 2 шага:</b>\n"
                 "<code>1.</code> Перейдите в ветку домашки (если есть темы) и напишите: <code>/setup 10-2</code> <i>(ваш класс)</i>\n"
@@ -1422,14 +1641,130 @@ def on_added_to_group(update):
             )
             kb = tg_types.InlineKeyboardMarkup()
             kb.row(
-                tg_types.InlineKeyboardButton("⚙️ Настроить сейчас", callback_data="setup:open"),
-                tg_types.InlineKeyboardButton("❓ Команды", callback_data="act_help")
+                tg_types.InlineKeyboardButton("⚙️ Настроить", callback_data="setup:open"),
+                tg_types.InlineKeyboardButton("💎 Тарифы", callback_data="pro:menu")
             )
             bot.send_message(update.chat.id, text, reply_markup=kb)
     except Exception as e:
         print(f"Join handler error: {e}")
 
-# === КОМАНДЫ ===
+# === АДМИН-КОМАНДЫ ВЛАДЕЛЬЦА ===
+@bot.message_handler(commands=["myid"])
+def cmd_myid(message):
+    bot.reply_to(
+        message,
+        f"👤 <b>Твой Telegram ID:</b> <code>{message.from_user.id}</code>\n"
+        f"💬 <b>ID этого чата:</b> <code>{message.chat.id}</code>"
+    )
+
+@bot.message_handler(commands=["admin"])
+def cmd_admin(message):
+    if not ADMIN_IDS:
+        bot.reply_to(
+            message,
+            f"⚠️ Добавь на Render переменную <code>ADMIN_ID</code> со значением <code>{message.from_user.id}</code>, чтобы открыть админку."
+        )
+        return
+    if not is_bot_owner(message.from_user.id):
+        return
+
+    data = load_data()
+    chats = data.get("chats", {})
+    pro_cnt = trial_cnt = free_cnt = total_msgs = 0
+    chat_lines = []
+
+    for cid, c in chats.items():
+        st, dleft, _ = get_plan_status(c)
+        if st == "pro":
+            pro_cnt += 1
+            badge = f"💎 {dleft}д"
+        elif st == "trial":
+            trial_cnt += 1
+            badge = f"🎁 {dleft}д"
+        else:
+            free_cnt += 1
+            badge = "⚪️ Free"
+        m_cnt = len(c.get("messages", []))
+        total_msgs += m_cnt
+        cls = html.escape(c.get("class_name") or "без класса")
+        chat_lines.append(f"• <code>{cid}</code> · <b>{cls}</b> · {badge} · {m_cnt} ДЗ")
+
+    pw = "ВКЛ 🔒" if PAYWALL_ENABLED else "ТЕСТ 🧪"
+    text = (
+        f"🛠 <b>Панель владельца</b>\n\n"
+        f"<blockquote>"
+        f"🏫 Всего чатов: <b>{len(chats)}</b> (💎 {pro_cnt} · 🎁 {trial_cnt} · ⚪️ {free_cnt})\n"
+        f"💬 Записей ДЗ: <b>{total_msgs}</b>  ·  Paywall: <b>{pw}</b>"
+        f"</blockquote>\n\n"
+        + ("\n".join(chat_lines[:20]) if chat_lines else "<i>Чатов пока нет.</i>")
+        + "\n\n<b>Команды:</b>\n"
+        "<code>/pro ID_чата 30</code> — выдать Pro на 30 дн.\n"
+        "<code>/unpro ID_чата</code> — сбросить Pro до Free"
+    )
+    bot.reply_to(message, text)
+
+@bot.message_handler(commands=["pro"])
+def cmd_pro(message):
+    if not is_bot_owner(message.from_user.id):
+        if message.chat.type != "private":
+            data = load_data()
+            c = get_chat(data, message.chat.id)
+            text, kb = group_pro_view(c, message.chat.id)
+            bot.reply_to(message, text, reply_markup=kb)
+        return
+
+    parts = (message.text or "").split()
+    if len(parts) < 3 or not parts[1].lstrip("-").isdigit() or not parts[2].isdigit():
+        bot.reply_to(message, "Формат: <code>/pro ID_чата ДНИ</code>\nПример: <code>/pro -1001234567890 30</code>")
+        return
+
+    target_cid = int(parts[1])
+    days = int(parts[2])
+    data = load_data()
+    c = get_chat(data, target_cid)
+    until_str = grant_pro_days(c, days)
+    save_data(data)
+
+    # Перерисовываем расписание без водяного знака, если оно есть
+    if c.get("schedule_json"):
+        try:
+            render_schedule_image(
+                c["schedule_json"], c.get("schedule_updated", "—"),
+                c.get("class_name", ""), sched_img_path(target_cid), show_watermark=False
+            )
+        except Exception:
+            pass
+
+    bot.reply_to(message, f"💎 Выдан Pro для чата <code>{target_cid}</code> до <b>{until_str}</b>.")
+    try:
+        tid = c.get("thread_id")
+        bot.send_message(
+            target_cid,
+            f"💎 <b>Pro-подписка активирована!</b>\n"
+            f"Все функции открыты для вашего класса до <b>{until_str}</b>.",
+            message_thread_id=int(tid) if tid else None
+        )
+    except Exception:
+        pass
+
+@bot.message_handler(commands=["unpro"])
+def cmd_unpro(message):
+    if not is_bot_owner(message.from_user.id):
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].lstrip("-").isdigit():
+        bot.reply_to(message, "Формат: <code>/unpro ID_чата</code>")
+        return
+
+    target_cid = int(parts[1])
+    data = load_data()
+    c = get_chat(data, target_cid)
+    c["pro_until"] = None
+    c["trial_until"] = (now_local().date() - timedelta(days=1)).strftime("%Y-%m-%d")
+    save_data(data)
+    bot.reply_to(message, f"⚪️ Чат <code>{target_cid}</code> переведен на Free.")
+
+# === ОСНОВНЫЕ КОМАНДЫ ===
 @bot.message_handler(commands=["start", "menu"])
 def cmd_menu(message):
     if message.chat.type == "private":
@@ -1468,10 +1803,13 @@ def cmd_setup(message):
         bot.reply_to(message, text, reply_markup=kb)
         return
 
-    parts = (message.text or "").split(maxsplit=1)
     data = load_data()
     c = get_chat(data, message.chat.id)
+    if not can_edit_chat(message.chat.id, message.from_user.id, c):
+        bot.reply_to(message, "🛡 Менять настройки могут только администраторы чата.")
+        return
 
+    parts = (message.text or "").split(maxsplit=1)
     if len(parts) > 1 and parts[1].strip():
         cls = parts[1].strip()[:24]
         c["class_name"] = cls
@@ -1524,6 +1862,11 @@ def cmd_tests(message):
     if message.chat.type == "private":
         return
     data = load_data()
+    c = get_chat(data, message.chat.id)
+    if not has_pro_access(c):
+        text, kb = paywall_view("трекер контрольных и дедлайнов")
+        bot.reply_to(message, text, reply_markup=kb)
+        return
     text, kb = build_tests_view(data, message.chat.id)
     bot.reply_to(message, text, reply_markup=kb, disable_web_page_preview=True)
 
@@ -1531,6 +1874,16 @@ def cmd_tests(message):
 def cmd_addtest(message):
     if message.chat.type == "private":
         return
+    data = load_data()
+    c = get_chat(data, message.chat.id)
+    if not has_pro_access(c):
+        text, kb = paywall_view("трекер контрольных и дедлайнов")
+        bot.reply_to(message, text, reply_markup=kb)
+        return
+    if not can_edit_chat(message.chat.id, message.from_user.id, c):
+        bot.reply_to(message, "🛡 Добавлять контрольные могут только администраторы чата.")
+        return
+
     parts = (message.text or "").split(maxsplit=3)
     if len(parts) < 4:
         bot.reply_to(
@@ -1550,8 +1903,6 @@ def cmd_addtest(message):
         bot.reply_to(message, "⚠️ Неверный формат даты. Используй <code>ДД.ММ</code>, например <code>15.12</code>.")
         return
 
-    data = load_data()
-    c = get_chat(data, message.chat.id)
     tid = c["next_test_id"]
     c["next_test_id"] += 1
     c["tests"].append({
@@ -1577,14 +1928,18 @@ def cmd_top(message):
 def cmd_del(message):
     if message.chat.type == "private":
         return
+    data = load_data()
+    c = get_chat(data, message.chat.id)
+    if not can_edit_chat(message.chat.id, message.from_user.id, c):
+        bot.reply_to(message, "🛡 Удалять записи могут только администраторы чата.")
+        return
+
     parts = (message.text or "").split()
     if len(parts) < 2 or not parts[1].lstrip("#").isdigit():
         bot.reply_to(message, "Укажи ID записи из <code>/base</code>, например: <code>/del 12</code>")
         return
 
     target_id = int(parts[1].lstrip("#"))
-    data = load_data()
-    c = get_chat(data, message.chat.id)
     before = len(c["messages"])
     c["messages"] = [m for m in c["messages"] if m.get("id") != target_id]
     if len(c["messages"]) < before:
@@ -1601,6 +1956,14 @@ def cmd_schedule(message):
 
     data = load_data()
     c = get_chat(data, message.chat.id)
+    if not has_pro_access(c):
+        text, kb = paywall_view("авто-парсинг расписания из Excel")
+        bot.reply_to(message, text, reply_markup=kb)
+        return
+    if not can_edit_chat(message.chat.id, message.from_user.id, c):
+        bot.reply_to(message, "🛡 Обновлять расписание могут только администраторы чата.")
+        return
+
     cls = c.get("class_name")
     if not cls:
         bot.reply_to(
@@ -1662,8 +2025,10 @@ def cmd_schedule(message):
         updated_str = now_local().strftime("%d.%m.%Y в %H:%M")
 
         safe_edit(status_msg.chat.id, status_msg.message_id, "🎨 <b>Шаг 3/3</b> · Рисую таблицу расписания...")
+        plan_st, _, _ = get_plan_status(c)
+        show_wm = (plan_st != "pro")
         out_path = sched_img_path(message.chat.id)
-        img_path = render_schedule_image(sched_json, updated_str, cls, out_path)
+        img_path = render_schedule_image(sched_json, updated_str, cls, out_path, show_watermark=show_wm)
 
         data = load_data()
         c = get_chat(data, message.chat.id)
@@ -1697,6 +2062,13 @@ def cmd_ask(message):
         bot.reply_to(message, "Команда <code>/ask</code> ищет по базе вашего чата — используй её в группе класса.")
         return
 
+    data = load_data()
+    c = get_chat(data, message.chat.id)
+    if not has_pro_access(c):
+        text, kb = paywall_view("ИИ-поиск по базе чата (/ask)")
+        bot.reply_to(message, text, reply_markup=kb)
+        return
+
     parts = (message.text or "").split(maxsplit=1)
     question = parts[1].strip() if len(parts) > 1 else ""
     if not question:
@@ -1704,8 +2076,6 @@ def cmd_ask(message):
         return
 
     status_msg = bot.reply_to(message, "🔎 <b>Ищу ответ в базе и расписании...</b>")
-    data = load_data()
-    c = get_chat(data, message.chat.id)
     cls = c.get("class_name") or "класса"
     history_text = "\n".join([f"[{m['date']}] {m['author']}: {m['text']}" for m in c["messages"]])
 
@@ -1747,6 +2117,8 @@ def handle_callbacks(call):
             text, kb = dm_home_view()
         elif page == "features":
             text, kb = dm_features_view()
+        elif page == "tariffs":
+            text, kb = dm_tariffs_view()
         elif page == "guide":
             text, kb = dm_guide_view()
         elif page == "checklists":
@@ -1791,6 +2163,37 @@ def handle_callbacks(call):
         text, kb = render_checklist_view(chk_id, chk)
         safe_edit(chat_id, msg_id, text, reply_markup=kb)
         bot.answer_callback_query(call.id)
+        return
+
+    # --- Монетизация и тестовые кнопки ---
+    if cb.startswith("pro:"):
+        parts = cb.split(":")
+        act = parts[1]
+        data = load_data()
+        c = get_chat(data, chat_id)
+
+        if act == "menu":
+            bot.answer_callback_query(call.id)
+            text, kb = group_pro_view(c, chat_id)
+            safe_edit(chat_id, msg_id, text, reply_markup=kb)
+        elif act == "buy" and len(parts) > 2:
+            bot.answer_callback_query(call.id)
+            text, kb = checkout_view(parts[2], chat_id, c)
+            safe_edit(chat_id, msg_id, text, reply_markup=kb)
+        elif act == "testpay" and len(parts) > 2:
+            if PAYWALL_ENABLED and not is_bot_owner(call.from_user.id):
+                bot.answer_callback_query(call.id, "Тестовая оплата выключена.", show_alert=True)
+                return
+            t = TARIFFS.get(parts[2], TARIFFS["1m"])
+            until_str = grant_pro_days(c, t["days"])
+            save_data(data)
+            bot.answer_callback_query(call.id, f"🧪 Тест-Pro активирован до {until_str}!")
+            text, kb = group_pro_view(c, chat_id)
+            safe_edit(chat_id, msg_id, f"✅ <b>Тестовая оплата прошла!</b> Pro продлён до <code>{until_str}</code>.\n\n" + text, reply_markup=kb)
+        elif act == "lockpreview":
+            bot.answer_callback_query(call.id)
+            text, kb = paywall_view("расписание из Excel и авто-сводка")
+            safe_edit(chat_id, msg_id, "🧪 <i>Так выглядит экран, когда закончился триал:</i>\n\n" + text, reply_markup=kb)
         return
 
     # --- Отправка чек-листа в ЛС ---
@@ -1839,6 +2242,10 @@ def handle_callbacks(call):
         data = load_data()
         c = get_chat(data, chat_id)
 
+        if act != "open" and not can_edit_chat(chat_id, call.from_user.id, c):
+            bot.answer_callback_query(call.id, "🛡 Менять настройки могут только админы чата.", show_alert=True)
+            return
+
         if act == "open":
             bot.answer_callback_query(call.id)
             text, kb = setup_view(c, thread_id)
@@ -1877,6 +2284,13 @@ def handle_callbacks(call):
             bot.answer_callback_query(call.id, f"⏰ Авто-сводка: {lbl}")
             text, kb = setup_view(c, thread_id)
             safe_edit(chat_id, msg_id, text, reply_markup=kb)
+        elif act == "adm":
+            c["admin_only_edit"] = not c.get("admin_only_edit", False)
+            save_data(data)
+            lbl = "Только админы" if c["admin_only_edit"] else "Все участники"
+            bot.answer_callback_query(call.id, f"🛡 Защита: {lbl}")
+            text, kb = setup_view(c, thread_id)
+            safe_edit(chat_id, msg_id, text, reply_markup=kb)
 
     elif cb in ("act_dz", "dz:1", "dz:2", "dz:week"):
         bot.answer_callback_query(call.id)
@@ -1892,11 +2306,14 @@ def handle_callbacks(call):
         safe_edit(chat_id, msg_id, text, reply_markup=kb)
 
     elif cb.startswith("bdel:"):
+        data = load_data()
+        c = get_chat(data, chat_id)
+        if not can_edit_chat(chat_id, call.from_user.id, c):
+            bot.answer_callback_query(call.id, "🛡 Удалять записи могут только админы чата.", show_alert=True)
+            return
         parts = cb.split(":")
         target_id = int(parts[1])
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-        data = load_data()
-        c = get_chat(data, chat_id)
         c["messages"] = [m for m in c["messages"] if m.get("id") != target_id]
         save_data(data)
         text, kb = build_base_view(c, chat_id, page=page)
@@ -1906,13 +2323,21 @@ def handle_callbacks(call):
     elif cb == "act_tests":
         bot.answer_callback_query(call.id)
         data = load_data()
+        c = get_chat(data, chat_id)
+        if not has_pro_access(c):
+            text, kb = paywall_view("трекер контрольных и дедлайнов")
+            safe_edit(chat_id, msg_id, text, reply_markup=kb)
+            return
         text, kb = build_tests_view(data, chat_id)
         safe_edit(chat_id, msg_id, text, reply_markup=kb)
 
     elif cb.startswith("tdel:"):
-        tid = int(cb.split(":")[1])
         data = load_data()
         c = get_chat(data, chat_id)
+        if not can_edit_chat(chat_id, call.from_user.id, c):
+            bot.answer_callback_query(call.id, "🛡 Удалять контрольные могут только админы.", show_alert=True)
+            return
+        tid = int(cb.split(":")[1])
         c["tests"] = [t for t in c["tests"] if t.get("id") != tid]
         save_data(data)
         text, kb = build_tests_view(data, chat_id)
@@ -1952,7 +2377,11 @@ def handle_callbacks(call):
         cls = c.get("class_name") or "класса"
         img_file = sched_img_path(chat_id)
         if not os.path.exists(img_file) and c.get("schedule_json"):
-            render_schedule_image(c["schedule_json"], c.get("schedule_updated", "—"), c.get("class_name", ""), img_file)
+            plan_st, _, _ = get_plan_status(c)
+            render_schedule_image(
+                c["schedule_json"], c.get("schedule_updated", "—"),
+                c.get("class_name", ""), img_file, show_watermark=(plan_st != "pro")
+            )
         if os.path.exists(img_file):
             with open(img_file, "rb") as photo:
                 bot.send_photo(
@@ -1987,6 +2416,8 @@ def handle_callbacks(call):
         scope = f"ветка <code>{tid}</code>" if tid else "весь чат"
         h_msk = c.get("auto_dz_hour_msk")
         auto_str = f"вкл ({h_msk:02d}:00 МСК)" if h_msk is not None else "выкл"
+        st, dleft, until_str = get_plan_status(c)
+        plan_str = f"Pro до {until_str}" if st == "pro" else (f"Триал ({dleft} дн.)" if st == "trial" else "Free")
         if GITHUB_TOKEN and GITHUB_REPO:
             gh_status = "GitHub ✅" if GH_CONNECTED else "ошибка токена ⚠️"
         else:
@@ -1995,6 +2426,7 @@ def handle_callbacks(call):
         text = (
             f"📊 <b>Состояние · {cls}</b>\n\n"
             f"🟢 Статус: <b>в сети 24/7</b>\n"
+            f"💎 Тариф: <b>{plan_str}</b>\n"
             f"☁️ Вечная база: <b>{gh_status}</b>\n"
             f"⏰ Авто-сводка: <b>{auto_str}</b>\n"
             f"📍 Режим: {scope}\n"
@@ -2025,7 +2457,7 @@ def handle_callbacks(call):
     else:
         bot.answer_callback_query(call.id)
 
-# === ПРОСЛУШИВАНИЕ ЧАТОВ (НАСТРОЙКА КЛАССА + ДЗ С ДВОЕТОЧИЕМ) ===
+# === ПРОСЛУШИВАНИЕ ЧАТОВ ===
 @bot.message_handler(content_types=["text", "photo"])
 def log_messages(message):
     if message.chat.type == "private":
@@ -2033,7 +2465,6 @@ def log_messages(message):
     if message.text and message.text.startswith("/"):
         return
 
-    # Если пользователь только что нажал «Изменить класс» в /setup
     key = (message.chat.id, message.from_user.id)
     if message.text and key in AWAITING_CLASS:
         ts = AWAITING_CLASS.pop(key)
@@ -2077,17 +2508,20 @@ def log_messages(message):
 
     photo_id = None
     if is_photo:
-        photo_id = message.photo[-1].file_id
-        try:
-            file_info = bot.get_file(photo_id)
-            downloaded = bot.download_file(file_info.file_path)
-            resp = ask_gemini([
-                "Кратко и точно перепиши домашнее задание с этого фото (предмет, номера, страницы, суть). Без воды.",
-                ai_types.Part.from_bytes(data=downloaded, mime_type="image/jpeg")
-            ])
-            text_content = f"{text_content} [С фото: {resp.text}]".strip()
-        except Exception:
-            text_content = f"{text_content} [Прикреплено фото]".strip()
+        if has_pro_access(c):
+            photo_id = message.photo[-1].file_id
+            try:
+                file_info = bot.get_file(photo_id)
+                downloaded = bot.download_file(file_info.file_path)
+                resp = ask_gemini([
+                    "Кратко и точно перепиши домашнее задание с этого фото (предмет, номера, страницы, суть). Без воды.",
+                    ai_types.Part.from_bytes(data=downloaded, mime_type="image/jpeg")
+                ])
+                text_content = f"{text_content} [С фото: {resp.text}]".strip()
+            except Exception:
+                text_content = f"{text_content} [Прикреплено фото]".strip()
+        else:
+            text_content = f"{text_content} [Фото — распознавание в Pro]".strip()
 
     if not text_content:
         return
@@ -2116,7 +2550,7 @@ def log_messages(message):
     c["stats"][uid] = user_stat
 
     save_data(data)
-    react(message, "⚡️" if is_photo else "👀")
+    react(message, "⚡️" if (is_photo and photo_id) else "👀")
 
     threading.Thread(
         target=extract_test_async,
@@ -2138,18 +2572,23 @@ def run_web():
 def init_bot():
     global BOT_USERNAME
     pull_from_github()
+    try:
+        BOT_USERNAME = bot.get_me().username or ""
+    except Exception:
+        pass
+
     data = load_data()
     for cid, c in data.get("chats", {}).items():
         img_file = sched_img_path(cid)
         if c.get("schedule_json") and not os.path.exists(img_file):
             try:
-                render_schedule_image(c["schedule_json"], c.get("schedule_updated", "—"), c.get("class_name", ""), img_file)
+                plan_st, _, _ = get_plan_status(c)
+                render_schedule_image(
+                    c["schedule_json"], c.get("schedule_updated", "—"),
+                    c.get("class_name", ""), img_file, show_watermark=(plan_st != "pro")
+                )
             except Exception:
                 pass
-    try:
-        BOT_USERNAME = bot.get_me().username or ""
-    except Exception:
-        pass
 
     group_cmds = [
         tg_types.BotCommand("menu", "Главная панель класса"),
@@ -2159,8 +2598,8 @@ def init_bot():
         tg_types.BotCommand("top", "Топ спасителей класса"),
         tg_types.BotCommand("raspisanie", "Загрузить расписание (ответ на Excel / фото)"),
         tg_types.BotCommand("ask", "Спросить ИИ по базе класса"),
-        tg_types.BotCommand("setup", "Настройка класса, ветки и авто-сводки"),
-        tg_types.BotCommand("addtest", "Добавить контрольную вручную"),
+        tg_types.BotCommand("setup", "Настройка класса, ветки и защиты"),
+        tg_types.BotCommand("pro", "Тарифы и Pro-подписка"),
     ]
     private_cmds = [
         tg_types.BotCommand("start", "Главное меню и подключение чата"),
