@@ -64,12 +64,40 @@ DAYS_RU = [
 
 AUTO_HOURS_CYCLE = [14, 16, 18, 20, None]
 
+# Ключевые слова для перехвата контрольных/работ (даже без двоеточия)
 TEST_KEYWORDS = (
-    "контрольн", "к/р", " кр", "самост", "с/р", " ср",
-    "зачет", "зачёт", "тест", "проверочн", "сочинен",
-    "изложен", "диктант", "проект", "дедлайн", "сдать",
-    "экзамен", "лабораторн", "доклад", "презентац"
+    "контрольн", "к/р", "самост", "с/р", "зачет", "зачёт",
+    "тест", "проверочн", "сочинен", "изложен", "диктант",
+    "экзамен", "лабораторн", "дедлайн", "коллоквиум",
+    "работа", "работу", "работы", "опрос", "наизусть",
+    "пересказ", "сдать", "сдаем", "сдаём", "выступлен",
+    "доклад", "презентац", "практическ", "аттестац"
 )
+
+TEST_WHOLE_WORDS = {"кр", "ср", "пр", "лр", "к/р", "с/р"}
+
+SPAM_AD_MARKERS = (
+    "uchi.ru", "учи.ру", "минпросвещ", "приказ от", "приказ №",
+    "олимпиада", "олимпиаде", "сертификат", "розыгрыш"
+)
+
+# Основы названий школьных предметов для точного фильтра «предмет:»
+SUBJECT_STEMS = (
+    "русск", "литерат", "алгебр", "геометр", "математ", "вероятн",
+    "физик", "физкульт", "физр", "физ-р", "хими", "биолог",
+    "истор", "обществ", "общаг", "географ", "страновед",
+    "англ", "немец", "франц", "испан", "китайс", "иностр",
+    "информат", "психолог", "финанс", "эконом", "право",
+    "проект", "индивид", "разговор", "горизонт", "россия",
+    "астрон", "черчен", "технол", "музык", "домашк", "задан"
+)
+
+SUBJECT_EXACT = {
+    "рус", "русс", "русяз", "лит", "литра", "алг", "геом", "мат", "матем",
+    "вис", "физ", "фк", "хим", "био", "ист", "общ", "гео", "англ", "иняз",
+    "инф", "инфа", "икт", "обж", "обзр", "ип", "мхк", "изо", "труд",
+    "доп", "дз", "финграм"
+}
 
 LATIN_TO_CYR = str.maketrans(
     "acekopxyABCEHKMOPTXY",
@@ -209,7 +237,7 @@ def default_chat_dict(class_name="", thread_id=None, configured=False):
         "next_id": 1,
         "next_test_id": 1,
         "last_auto_dz": "",
-        "last_menu_msg_id": None,
+        "last_bot_msgs": {},
         "last_pinned_dz_id": None,
         "last_pinned_sched_id": None,
     }
@@ -234,7 +262,7 @@ def load_data():
                 for k in (
                     "schedule", "schedule_json", "schedule_updated",
                     "messages", "stats", "tests", "next_id", "next_test_id",
-                    "last_auto_dz", "last_menu_msg_id", "last_pinned_dz_id", "last_pinned_sched_id"
+                    "last_auto_dz", "last_pinned_dz_id", "last_pinned_sched_id"
                 ):
                     if k in data:
                         c[k] = data[k]
@@ -280,11 +308,46 @@ def get_chat(data, chat_id):
     defaults = default_chat_dict()
     for k, v in defaults.items():
         c.setdefault(k, v)
+    if not isinstance(c.get("last_bot_msgs"), dict):
+        c["last_bot_msgs"] = {}
     for m in c["messages"]:
         if "id" not in m:
             m["id"] = c["next_id"]
             c["next_id"] += 1
     return c
+
+# === АВТОУДАЛЕНИЕ СТАРЫХ СООБЩЕНИЙ БОТА ===
+def delete_prev_bot_msgs(chat_id, key, keep_ids=None):
+    keep = set(keep_ids or [])
+    data = load_data()
+    c = get_chat(data, chat_id)
+    pinned_dz = c.get("last_pinned_dz_id")
+    pinned_sched = c.get("last_pinned_sched_id")
+    old_ids = c["last_bot_msgs"].get(key, [])
+    if isinstance(old_ids, int):
+        old_ids = [old_ids]
+
+    for mid in old_ids:
+        if not mid or mid in keep:
+            continue
+        if mid in (pinned_dz, pinned_sched) and key not in ("auto_dz", "sched_replace"):
+            continue
+        try:
+            bot.delete_message(chat_id, mid)
+        except Exception:
+            pass
+
+    c["last_bot_msgs"][key] = [m for m in old_ids if m in keep]
+    save_data(data)
+
+def track_bot_msgs(chat_id, key, msg_ids):
+    if isinstance(msg_ids, int):
+        msg_ids = [msg_ids]
+    clean = [int(m) for m in msg_ids if m]
+    data = load_data()
+    c = get_chat(data, chat_id)
+    c["last_bot_msgs"][key] = clean
+    save_data(data)
 
 def get_plan_status(c):
     today = now_local().date()
@@ -374,6 +437,102 @@ def add_to_group_url():
     if not BOT_USERNAME:
         return None
     return f"https://t.me/{BOT_USERNAME}?startgroup=true&admin=pin_messages+delete_messages"
+
+# === УМНАЯ ПРОВЕРКА: ДЗ ИЛИ РЕКЛАМА/ФЛУД ===
+def get_schedule_subject_words(c):
+    words = set()
+    sjson = c.get("schedule_json")
+    if isinstance(sjson, dict):
+        for d in sjson.get("days", []):
+            for les in d.get("lessons", []):
+                subj = norm_cyr(les.get("subject", ""))
+                for w in re.findall(r"[а-яё]{3,}", subj):
+                    words.add(w)
+    return words
+
+def is_spam_ad(text):
+    low = norm_cyr(text)
+    if any(m in low for m in SPAM_AD_MARKERS):
+        return True
+    return False
+
+def is_homework_message(text, c):
+    if not text or ":" not in text:
+        return False
+    if is_spam_ad(text):
+        return False
+
+    sched_words = get_schedule_subject_words(c)
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+        m = re.match(r"^([^:\n]{1,35}):", line)
+        if not m:
+            continue
+        prefix_raw = m.group(1).strip()
+        if not prefix_raw or "http" in prefix_raw.lower() or "www" in prefix_raw.lower():
+            continue
+        words = re.findall(r"[а-яёa-z0-9]+", norm_cyr(prefix_raw))
+        if not words or len(words) > 3:
+            continue
+        # Отсекаем время вроде 14:30
+        if all(w.isdigit() for w in words):
+            continue
+
+        for w in words:
+            if w in SUBJECT_EXACT:
+                return True
+            if any(w.startswith(st) for st in SUBJECT_STEMS):
+                return True
+            if w in sched_words:
+                return True
+    return False
+
+def might_be_test_message(text):
+    if not text or len(text.strip()) < 6:
+        return False
+    if is_spam_ad(text):
+        return False
+    low = norm_cyr(text)
+    if any(k in low for k in TEST_KEYWORDS):
+        return True
+    words = set(re.findall(r"[а-яёa-z/]+", low))
+    if words & TEST_WHOLE_WORDS:
+        return True
+    return False
+
+# === КАЛЕНДАРЬ НА 14 ДНЕЙ ПО РАСПИСАНИЮ (ДЛЯ ТОЧНОГО РАСЧЕТА ДАТ К/Р) ===
+def build_14day_calendar(c, now_dt):
+    day_subjects = {}
+    sjson = c.get("schedule_json")
+    if isinstance(sjson, dict) and sjson.get("days"):
+        for d in sjson.get("days", []):
+            d_name = norm_cyr(d.get("day", ""))
+            idx = next((i for i, ru in enumerate(DAYS_RU) if ru.lower() in d_name or d_name in ru.lower()), None)
+            if idx is None:
+                continue
+            subjs = []
+            for les in d.get("lessons", []):
+                s = str(les.get("subject") or "").strip()
+                if s:
+                    subjs.append(s)
+            day_subjects[idx] = subjs
+
+    monday = now_dt.date() - timedelta(days=now_dt.weekday())
+    lines = []
+    for offset in range(14):
+        dt = monday + timedelta(days=offset)
+        week_tag = "ЭТА НЕДЕЛЯ" if offset < 7 else "СЛЕДУЮЩАЯ НЕДЕЛЯ"
+        today_tag = " [СЕГОДНЯ]" if dt == now_dt.date() else ""
+        wd = dt.weekday()
+        if day_subjects:
+            subjs = day_subjects.get(wd, [])
+            subj_str = ", ".join(subjs) if subjs else "Уроков нет / Выходной"
+        else:
+            subj_str = "(смотри расписание выше)"
+        lines.append(f"[{week_tag}] {dt.strftime('%Y-%m-%d')} ({DAYS_RU[wd]}){today_tag}: {subj_str}")
+    return "\n".join(lines)
 
 # === ШРИФТЫ С КИРИЛЛИЦЕЙ ===
 def find_font_paths():
@@ -874,6 +1033,7 @@ def safe_edit(chat_id, msg_id, text, reply_markup=None):
             reply_markup=reply_markup,
             disable_web_page_preview=True
         )
+        return True
     except Exception:
         try:
             bot.edit_message_text(
@@ -882,13 +1042,23 @@ def safe_edit(chat_id, msg_id, text, reply_markup=None):
                 reply_markup=reply_markup,
                 disable_web_page_preview=True
             )
+            return True
         except Exception:
-            pass
+            return False
 
 def react(message, emoji):
     try:
         bot.set_message_reaction(
             message.chat.id, message.message_id,
+            [tg_types.ReactionTypeEmoji(emoji)]
+        )
+    except Exception:
+        pass
+
+def react_by_id(chat_id, msg_id, emoji):
+    try:
+        bot.set_message_reaction(
+            chat_id, msg_id,
             [tg_types.ReactionTypeEmoji(emoji)]
         )
     except Exception:
@@ -914,7 +1084,7 @@ def paywall_view(feature_name="эта функция"):
         f"</blockquote>\n\n"
         f"<b>Что открывается в Pro:</b>\n"
         f"• Авто-таблица расписания из Excel без водяного знака\n"
-        f"• Распознавание фото и кнопка «📎 Фото к ДЗ»\n"
+        f"• Авто-прикрепление фото к ДЗ\n"
         f"• Ежедневная авто-сводка в чат\n"
         f"• ДЗ на «Послезавтра» и «Неделю» + чек-лист в ЛС\n"
         f"• Трекер контрольных и ИИ-поиск <code>/ask</code>"
@@ -943,7 +1113,7 @@ def group_pro_view(c, chat_id):
         f"ID чата для оплаты: <code>{chat_id}</code></blockquote>\n\n"
         f"<b>Одна подписка открывает Pro для всех учеников чата:</b>\n"
         f"• Расписание картинкой из Excel <i>(без водяного знака)</i>\n"
-        f"• Распознавание и прикрепление фото к ДЗ\n"
+        f"• Авто-прикрепление фото к сводке ДЗ\n"
         f"• Авто-сводка каждый день + трекер контрольных\n"
         f"• ДЗ на неделю вперед, чек-листы в ЛС и <code>/ask</code>{mode_note}"
     )
@@ -1002,7 +1172,7 @@ def dm_tariffs_view():
         "<b>В базовом (Free) всегда бесплатно:</b>\n"
         "Текстовое ДЗ на завтра, база заданий и топ класса.\n\n"
         "<b>В Pro открываются:</b>\n"
-        "Расписание из Excel без водяного знака, чтение фото доски, "
+        "Расписание из Excel без водяного знака, прикрепление фото к ДЗ, "
         "авто-сводка каждый день, трекер контрольных, неделя вперед, чек-листы в ЛС и <code>/ask</code>."
     )
     kb = tg_types.InlineKeyboardMarkup()
@@ -1027,7 +1197,7 @@ def dm_home_view():
         "собираю ДЗ без флуда, ловлю даты контрольных и каждый день присылаю готовую сводку."
         "</blockquote>\n\n"
         "<b>Запуск за 30 секунд:</b>\n"
-        "<code>1.</code> Добавь меня в чат класса и выдай права админа\n"
+        "<code>1.</code> Добавь меня в чат класса и выдай право на закреп\n"
         "<code>2.</code> Напиши в ветке с ДЗ команду <code>/setup 10-2</code> <i>(свой класс)</i>\n"
         "<code>3.</code> Ответь <code>/raspisanie</code> на школьный Excel-файл"
     )
@@ -1049,20 +1219,20 @@ def dm_features_view():
     text = (
         "✦ <b>Что умеет ассистент</b>\n\n"
         "📊 <b>Красивое расписание из Excel</b>\n"
-        "Кидаете общий файл всей школы — бот сам находит ваш класс, "
-        "выносит кабинеты в отдельную колонку и рисует чистую цветную таблицу.\n\n"
+        "Кидаете общий файл всей школы — бот сам вырезает ваш класс, "
+        "выносит кабинеты в отдельную колонку и рисует цветную таблицу.\n\n"
         "📚 <b>Умная сводка ДЗ без флуда</b>\n"
-        "Игнорирует болтовню, запоминает только текст и фото с двоеточием (<code>алгебра: №55</code>), "
-        "сам отсеивает устаревшие задания и прикрепляет оригиналы фоток.\n\n"
+        "Запоминает текст и фото в формате <code>предмет: задание</code>, "
+        "отсеивает устаревшее, скрывает пустые уроки и сам прикрепляет фото к сводке.\n\n"
         "⏰ <b>Авто-сводка каждый день</b>\n"
-        "В выбранное время (по умолчанию 14:00 МСК) сам присылает готовое ДЗ на завтра "
+        "В выбранное время (по умолчанию 14:00 МСК) присылает готовое ДЗ на завтра "
         "и тихо закрепляет сообщение.\n\n"
-        "📝 <b>Трекер контрольных и дедлайнов</b>\n"
-        "Сам вылавливает из чата к/р, зачеты и сочинения с обратным отсчетом дней.\n\n"
+        "📝 <b>Умный трекер контрольных</b>\n"
+        "Ловит упоминания контрольных и проверочных даже без двоеточия и сам вычисляет их дату по расписанию.\n\n"
         "✅ <b>Личный чек-лист</b>\n"
-        "Кнопка <i>«✅ В личку»</i> под любой сводкой присылает сюда интерактивный список с галочками.\n\n"
-        "🏆 <b>Топ спасителей и ИИ-поиск</b>\n"
-        "Рейтинг тех, кто делится ДЗ, плюс команда <code>/ask</code> для любого вопроса по чату."
+        "Кнопка <i>«✅ В личку»</i> под сводкой присылает сюда интерактивный список с галочками.\n\n"
+        "💾 <b>Ручное сохранение <code>/save</code></b>\n"
+        "Если какое-то ДЗ написали без формата — просто ответьте на него <code>/save</code>."
     )
     kb = tg_types.InlineKeyboardMarkup()
     url = add_to_group_url()
@@ -1084,11 +1254,10 @@ def dm_guide_view():
         "<code>/setup 10-2</code> <i>(вместо 10-2 укажи ваш класс)</i>\n"
         "Бот сам привяжется к этой ветке и запомнит класс.\n\n"
         "<b>Шаг 3 · Загрузи расписание</b>\n"
-        "Ответь (Reply) командой <code>/raspisanie</code> на школьный файл <b>.xlsx</b>, PDF или фото — "
-        "через пару секунд бот скинет и закрепит готовую таблицу.\n\n"
+        "Ответь (Reply) командой <code>/raspisanie</code> на школьный файл <b>.xlsx</b>, PDF или фото.\n\n"
         "<b>Шаг 4 · Пишите ДЗ через двоеточие</b>\n"
         "<blockquote><code>русский: упр. 142</code>\n<code>алгебра:</code> + прикрепленное фото доски</blockquote>\n"
-        "Бот поставит реакцию 👀 или ⚡️ и добавит задание в базу. Флуд он игнорирует."
+        "Если кто-то забыл двоеточие — просто ответь на сообщение командой <code>/save</code>."
     )
     kb = tg_types.InlineKeyboardMarkup()
     url = add_to_group_url()
@@ -1164,7 +1333,7 @@ def group_menu_view(c):
     text = (
         f"✦ <b>Класс {cls}</b>  ·  <i>{DAYS_RU[now.weekday()]}, {now.strftime('%d.%m')}</i>\n\n"
         f"{hint}\n\n"
-        f"<i>Пиши ДЗ в формате <code>предмет: задание</code> — я всё соберу.</i>"
+        f"<i>Пиши ДЗ в формате <code>предмет: задание</code> или сохраняй через <code>/save</code>.</i>"
     )
 
     kb = tg_types.InlineKeyboardMarkup(row_width=2)
@@ -1235,7 +1404,7 @@ def build_base_view(c, chat_id, page=0):
         return (
             "🗂 <b>База ДЗ пуста</b>\n\n"
             "<blockquote>Пишите задания через двоеточие (<code>алгебра: №55</code>) "
-            "или подписывайте так фото — они появятся здесь.</blockquote>",
+            "или сохраняйте вручную через <code>/save</code>.</blockquote>",
             back_kb()
         )
 
@@ -1299,7 +1468,7 @@ def build_tests_view(data, chat_id):
     if not active:
         text = (
             "📝 <b>Контрольные и дедлайны</b>\n\n"
-            "<blockquote>Пока спокойно — ближайших работ нет. Я сам добавляю сюда к/р и зачеты из сообщений с ДЗ.</blockquote>\n\n"
+            "<blockquote>Пока спокойно — ближайших работ нет. Я сам ловлю упоминания к/р и проверочных из чата (даже без двоеточия).</blockquote>\n\n"
             "<i>Добавить вручную:</i> <code>/addtest 15.12 Физика Контрольная</code>"
         )
         return text, back_kb()
@@ -1338,9 +1507,8 @@ def build_tests_view(data, chat_id):
     kb.row(tg_types.InlineKeyboardButton("⬅️ В меню", callback_data="act_menu"))
     return "\n\n".join(blocks), kb
 
-def extract_test_async(text_content, chat_id, msg_id):
-    low = text_content.lower()
-    if not any(k in low for k in TEST_KEYWORDS):
+def extract_test_async(text_content, chat_id, msg_id, react_if_found=False):
+    if not might_be_test_message(text_content):
         return
     try:
         data = load_data()
@@ -1348,20 +1516,35 @@ def extract_test_async(text_content, chat_id, msg_id):
         if not has_pro_access(c):
             return
         now = now_local()
+        calendar_14 = build_14day_calendar(c, now)
+
         prompt = f"""
+Ты — умный трекер школьных контрольных и проверочных работ.
 Сегодня: {now.strftime('%Y-%m-%d')} ({DAYS_RU[now.weekday()]}).
-Расписание класса:
+
+Календарь уроков класса на 2 недели (с понедельника этой недели по воскресенье следующей):
+{calendar_14}
+
+Полное расписание:
 {c['schedule']}
 
-Сообщение с ДЗ:
+Сообщение из школьного чата:
 {text_content}
 
-Есть ли здесь упоминание контрольной, самостоятельной, теста, зачета, диктанта, сочинения или важного дедлайна со сдачей работы?
-Если да — вычисли точную дату (YYYY-MM-DD) по расписанию или указанной дате.
+ЗАДАЧА:
+Определи, говорится ли в сообщении о школьной контрольной, самостоятельной, проверочной, тесте, зачёте, диктанте, сочинении, устном опросе, работе по предмету или важном учебном дедлайне.
+СТРОГО ИГНОРИРУЙ: рекламу, олимпиады на сайтах (Учи.ру и т.д.), общие объявления не про учебную работу класса, обычный флуд.
+
+КАК ВЫЧИСЛИТЬ ДАТУ (СТРОГО ПО КАЛЕНДАРЮ ВЫШЕ):
+- Если сказано «на последнем уроке <предмета> на этой неделе» — найди ВСЕ дни с пометкой [ЭТА НЕДЕЛЯ], где есть этот предмет, и возьми САМЫЙ ПОЗДНИЙ из них!
+- Если сказано «на следующем уроке <предмета>» или дата не указана — возьми ближайший будущий день (строго позже сегодня), где в календаре есть этот предмет.
+- Если сказано «в пятницу», «на следующей неделе» или указано число — сверься с точными датами в календаре выше.
+- Если в сообщении упомянуто сразу несколько работ — верни их все в списке.
+
 Верни СТРОГО JSON без markdown:
-{{"found": true, "subject": "Физика", "title": "Контрольная по механике", "date": "2026-12-10"}}
-Если нет контрольной/дедлайна или дату невозможно определить — верни:
-{{"found": false}}
+{{"found": true, "items": [{{"subject": "История", "title": "Проверочная работа по датам", "date": "2026-12-10"}}]}}
+Если это НЕ контрольная/работа/дедлайн или дату невозможно определить — верни:
+{{"found": false, "items": []}}
 """
         resp = ask_gemini(
             prompt,
@@ -1370,35 +1553,53 @@ def extract_test_async(text_content, chat_id, msg_id):
         res = parse_json_safe(resp.text)
         if not res.get("found"):
             return
-        dt_str = str(res.get("date") or "").strip()
-        d = datetime.strptime(dt_str, "%Y-%m-%d").date()
-        if d < now.date():
-            return
 
-        subj = str(res.get("subject") or "").strip()
-        title = str(res.get("title") or "").strip()
-        if not subj or not title:
-            return
+        items = res.get("items") or []
+        if not items and res.get("date"):
+            items = [res]
 
+        added_any = False
         data = load_data()
         c = get_chat(data, chat_id)
-        for existing in c["tests"]:
-            if existing.get("date") == dt_str and existing.get("subject", "").lower() == subj.lower():
-                existing["title"] = title
-                existing["msg_id"] = msg_id
-                save_data(data)
-                return
 
-        c["tests"].append({
-            "id": c["next_test_id"],
-            "subject": subj,
-            "title": title,
-            "date": dt_str,
-            "chat_id": chat_id,
-            "msg_id": msg_id
-        })
-        c["next_test_id"] += 1
-        save_data(data)
+        for it in items:
+            dt_str = str(it.get("date") or "").strip()
+            subj = str(it.get("subject") or "").strip()
+            title = str(it.get("title") or "").strip()
+            if not dt_str or not subj or not title:
+                continue
+            try:
+                d = datetime.strptime(dt_str, "%Y-%m-%d").date()
+            except Exception:
+                continue
+            if d < now.date():
+                continue
+
+            updated_existing = False
+            for existing in c["tests"]:
+                if existing.get("date") == dt_str and norm_cyr(existing.get("subject", "")) == norm_cyr(subj):
+                    existing["title"] = title
+                    existing["msg_id"] = msg_id
+                    updated_existing = True
+                    added_any = True
+                    break
+
+            if not updated_existing:
+                c["tests"].append({
+                    "id": c["next_test_id"],
+                    "subject": subj,
+                    "title": title,
+                    "date": dt_str,
+                    "chat_id": chat_id,
+                    "msg_id": msg_id
+                })
+                c["next_test_id"] += 1
+                added_any = True
+
+        if added_any:
+            save_data(data)
+            if react_if_found:
+                react_by_id(chat_id, msg_id, "📝")
     except Exception as e:
         print(f"Test extract error: {e}")
 
@@ -1421,7 +1622,7 @@ def format_top_text(c):
         cnt = item.get("count", 0)
         lines.append(f"{badge} {name} — <b>{cnt}</b> ДЗ")
 
-    lines.append("\n<i>Считается каждое сохраненное ДЗ с реакцией 👀 или ⚡️</i>")
+    lines.append("\n<i>Считается каждое сохраненное ДЗ (👀, ⚡️ или /save)</i>")
     return "\n".join(lines)
 
 # === ЛИЧНЫЙ ЧЕК-ЛИСТ В ЛС ===
@@ -1458,7 +1659,7 @@ def render_checklist_view(chk_id, chk):
 
     return header + "\n\n" + "\n\n".join(item_lines), kb
 
-# === СБОРКА ДЗ (С ВОЗДУХОМ МЕЖДУ СТРОКАМИ) ===
+# === СБОРКА ДЗ (ТОЛЬКО ЗАДАННЫЕ ПРЕДМЕТЫ + АВТО-ФОТО) ===
 def get_school_days_ahead(schedule_text, base_dt):
     has_sun = "воскресенье" in (schedule_text or "").lower()
     days = []
@@ -1470,6 +1671,8 @@ def get_school_days_ahead(schedule_text, base_dt):
         days.append(cur)
     return days
 
+EMPTY_HW_VALUES = {"", "-", "—", "нет", "не задано", "не скидывали", "ничего", "нет дз", "null", "none"}
+
 def build_homework_summary(data, chat_id, mode="1", is_auto=False):
     c = get_chat(data, chat_id)
     cls = c.get("class_name") or "класса"
@@ -1477,6 +1680,7 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
     now = now_local()
     school_days = get_school_days_ahead(c["schedule"], now)
     today_str = f"{now.strftime('%d.%m.%Y')} ({DAYS_RU[now.weekday()]})"
+    calendar_14 = build_14day_calendar(c, now)
 
     cutoff = (now - timedelta(days=14)).date()
     fresh_msgs = []
@@ -1491,7 +1695,7 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
         fresh_msgs.append(m)
 
     if not fresh_msgs:
-        return None, None, "📭 <b>Свежих записей за последние 14 дней нет.</b>"
+        return None, None, [], "📭 <b>Свежих записей за последние 14 дней нет.</b>"
 
     msg_by_id = {str(m["id"]): m for m in fresh_msgs}
     history_lines = []
@@ -1502,6 +1706,14 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
 
     checklist_items = []
     checklist_title = ""
+    collected_photo_ids = []  # список кортежей (msg_id_str, subject_label)
+    seen_pids = set()
+
+    def register_photo(mid_val, subj_label):
+        mid_s = str(mid_val)
+        if mid_s in msg_by_id and msg_by_id[mid_s].get("photo_id") and mid_s not in seen_pids:
+            seen_pids.add(mid_s)
+            collected_photo_ids.append((mid_s, subj_label))
 
     if mode == "week":
         week_list_str = ", ".join([f"{d.strftime('%d.%m')} ({DAYS_RU[d.weekday()]})" for d in school_days])
@@ -1510,20 +1722,21 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
 Сегодня: {today_str}.
 Собери актуальную домашку на ближайшую учебную неделю: {week_list_str}.
 
-Актуальное расписание класса:
-{c['schedule']}
+Календарь расписания:
+{calendar_14}
 
 Сохраненные сообщения с ДЗ:
 {history_text}
 
 ПРАВИЛА:
-1. Разбей актуальное ДЗ по дням из списка выше (в порядке дат). Включай только те предметы, по которым ЕСТЬ актуальное ДЗ (пустые уроки без ДЗ в режиме недели не пиши).
+1. Разбей актуальное ДЗ по дням из списка выше (в порядке дат). Включай ТОЛЬКО те предметы, по которым ЕСТЬ актуальное ДЗ (текст или фото). Предметы без ДЗ НЕ включай вообще!
 2. Если между датой сообщения и целевым днем этот предмет УЖЕ проходил — ДЗ устарело, не включай его (кроме случаев с явно указанной будущей датой).
-3. Пиши задание кратко, без смайликов. Для каждого задания укажи "source_id" — числовой ID исходного сообщения из [ID:...].
-4. В "photo_ids" укажи список ID сообщений с «ЕСТЬ ФОТО», которые реально пригодились.
+3. Если в сообщении с пометкой «ЕСТЬ ФОТО» нет текста задания (только предмет), пиши "homework": "см. фото".
+4. Пиши задание кратко, без смайликов. Для каждого задания укажи "source_id" — числовой ID исходного сообщения из [ID:...].
+5. В "photo_ids" укажи список всех числовых ID сообщений с «ЕСТЬ ФОТО», которые относятся к этим заданиям.
 
 Верни СТРОГО JSON без markdown:
-{{"days": [{{"label": "07.12 (Понедельник)", "items": [{{"subject": "Алгебра", "homework": "№254", "source_id": 12}}]}}], "photo_ids": [12]}}
+{{"days": [{{"label": "08.12 (Вторник)", "items": [{{"subject": "Алгебра", "homework": "см. фото", "source_id": 12}}]}}], "photo_ids": [12]}}
 """
         response = ask_gemini(
             prompt,
@@ -1534,30 +1747,40 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
         checklist_title = f"Неделя ({cls})"
         day_sections = []
         for d_block in res.get("days", []):
-            d_items = [it for it in d_block.get("items", []) if (it.get("homework") or "").strip()]
-            if not d_items:
-                continue
             d_label = str(d_block.get("label") or "").strip()
             sec_lines = [f"📅 <b>{html.escape(d_label)}</b>"]
-            for it in d_items:
+            added_in_day = 0
+            for it in d_block.get("items", []):
                 subj = str(it.get("subject") or "").strip()
                 hw = str(it.get("homework") or "").strip()
-                if not subj or not hw:
+                src_id = it.get("source_id")
+                src = msg_by_id.get(str(src_id)) if src_id is not None else None
+                has_ph = bool(src and src.get("photo_id"))
+                if not subj:
                     continue
+                if hw.lower() in EMPTY_HW_VALUES:
+                    if has_ph:
+                        hw = "см. фото"
+                    else:
+                        continue
                 emoji = get_subject_emoji(subj)
-                src = msg_by_id.get(str(it.get("source_id")))
                 link = make_msg_link((src.get("chat_id") if src else None) or chat_id, src.get("msg_id") if src else None)
                 link_str = f' <a href="{link}">→</a>' if link else ""
                 sec_lines.append(f"{emoji} <b>{html.escape(subj)}:</b> {html.escape(hw)}{link_str}")
                 checklist_items.append({"day": d_label.split()[0], "subject": subj, "homework": hw})
-            day_sections.append("\n\n".join(sec_lines))
+                if has_ph:
+                    register_photo(src_id, subj)
+                added_in_day += 1
+            if added_in_day > 0:
+                day_sections.append("\n\n".join(sec_lines))
 
         if day_sections:
             full_text = "📚 <b>ДЗ на ближайшую неделю</b>\n\n" + "\n\n────────────\n\n".join(day_sections)
         else:
-            full_text = "📚 <b>ДЗ на ближайшую неделю</b>\n\n<i>Актуальных заданий пока не скидывали.</i>"
+            full_text = "📚 <b>ДЗ на ближайшую неделю</b>\n\n<i>Актуальных заданий пока нет.</i>"
 
-        raw_pids = res.get("photo_ids", [])
+        for pid in res.get("photo_ids", []):
+            register_photo(pid, "ДЗ")
 
     else:
         target_day = school_days[0] if mode == "1" else school_days[1]
@@ -1569,23 +1792,24 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
 Сегодня: {today_str}.
 Собираем домашку на: {target_str}.
 
-Актуальное расписание класса:
-{c['schedule']}
+Календарь расписания:
+{calendar_14}
 
 Сохраненные сообщения с ДЗ:
 {history_text}
 
 ПРАВИЛА:
-1. Определи список уникальных уроков на {target_str} по порядку из расписания (сдвоенный предмет пиши один раз).
-2. Проверяй дату каждого сообщения относительно расписания! Если между датой отправки ДЗ и днем {target_str} этот предмет УЖЕ ПРОХОДИЛ по расписанию (включая сегодня, если ДЗ скинули вчера или раньше) — это ДЗ УСТАРЕЛО, не добавляй его. Исключение: явно указана будущая дата или день недели.
-3. Если предмет идет раз в неделю, ДЗ с прошлой недели после урока или с текущей недели — АКТУАЛЬНО.
-4. Пиши задание кратко, без воды и без смайликов. Если по предмету ДЗ нет — оставляй "homework": "" и "source_id": null.
-5. Для каждого предмета с ДЗ укажи "source_id" — числовой ID самого актуального сообщения из [ID:...].
-6. В "notes" запиши только важные общие пометки (контрольная, сдать тетради) — если нет, оставь "".
-7. В "photo_ids" укажи список числовых ID сообщений с «ЕСТЬ ФОТО», которые относятся к заданиям на {target_str}.
+1. Сверься с уроками на {target_str} по расписанию.
+2. Включай в "items" ТОЛЬКО те предметы, по которым ЕСТЬ актуальное ДЗ (текст или пометка «ЕСТЬ ФОТО»). Если по предмету ничего не задано — вообще НЕ добавляй этот предмет в "items"!
+3. Проверяй дату каждого сообщения относительно расписания! Если между датой отправки ДЗ и днем {target_str} этот предмет УЖЕ ПРОХОДИЛ по расписанию (включая сегодня, если ДЗ скинули вчера или раньше) — это ДЗ УСТАРЕЛО, не добавляй его. Исключение: явно указана будущая дата или день недели.
+4. Если предмет идет раз в неделю, ДЗ с прошлой недели после урока или с текущей недели — АКТУАЛЬНО.
+5. Если у сообщения стоит «ЕСТЬ ФОТО» и текста задания нет (только предмет или «задание на фото»), пиши "homework": "см. фото".
+6. Для каждого предмета укажи "source_id" — числовой ID самого актуального сообщения из [ID:...].
+7. В "notes" запиши только важные общие пометки (контрольная, сдать тетради) — если нет, оставь "".
+8. В "photo_ids" укажи список всех числовых ID сообщений с «ЕСТЬ ФОТО», которые относятся к заданиям на {target_str}.
 
 Верни СТРОГО JSON без markdown:
-{{"items": [{{"subject": "Русский язык", "homework": "упр. 142", "source_id": 12}}], "notes": "", "photo_ids": [12]}}
+{{"items": [{{"subject": "Алгебра", "homework": "см. фото", "source_id": 12}}], "notes": "", "photo_ids": [12]}}
 """
         response = ask_gemini(
             prompt,
@@ -1596,32 +1820,42 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
         icon = "⏰" if is_auto else "📚"
         blocks = [f"{icon} <b>ДЗ на {target_day.strftime('%d.%m')} · {DAYS_RU[target_day.weekday()]}</b>"]
 
-        items = res.get("items", [])
-        if not items:
-            blocks.append("<i>На этот день уроков не найдено.</i>")
-        else:
-            for it in items:
-                subj = str(it.get("subject") or "").strip()
-                if not subj:
-                    continue
-                hw = str(it.get("homework") or "").strip()
-                emoji = get_subject_emoji(subj)
-                safe_subj = html.escape(subj)
-                if hw and hw.lower() not in ("-", "—", "нет", "не задано", "не скидывали"):
-                    src = msg_by_id.get(str(it.get("source_id")))
-                    link = make_msg_link((src.get("chat_id") if src else None) or chat_id, src.get("msg_id") if src else None)
-                    link_str = f' <a href="{link}">→</a>' if link else ""
-                    blocks.append(f"{emoji} <b>{safe_subj}:</b> {html.escape(hw)}{link_str}")
-                    checklist_items.append({"subject": subj, "homework": hw})
+        added_cnt = 0
+        for it in res.get("items", []):
+            subj = str(it.get("subject") or "").strip()
+            if not subj:
+                continue
+            hw = str(it.get("homework") or "").strip()
+            src_id = it.get("source_id")
+            src = msg_by_id.get(str(src_id)) if src_id is not None else None
+            has_ph = bool(src and src.get("photo_id"))
+
+            if hw.lower() in EMPTY_HW_VALUES:
+                if has_ph:
+                    hw = "см. фото"
                 else:
-                    blocks.append(f"{emoji} <b>{safe_subj}:</b> <i>не скидывали</i>")
+                    continue
+
+            emoji = get_subject_emoji(subj)
+            safe_subj = html.escape(subj)
+            link = make_msg_link((src.get("chat_id") if src else None) or chat_id, src.get("msg_id") if src else None)
+            link_str = f' <a href="{link}">→</a>' if link else ""
+            blocks.append(f"{emoji} <b>{safe_subj}:</b> {html.escape(hw)}{link_str}")
+            checklist_items.append({"subject": subj, "homework": hw})
+            if has_ph:
+                register_photo(src_id, subj)
+            added_cnt += 1
+
+        if added_cnt == 0:
+            blocks.append("<i>На этот день ничего не задано (или ещё не скидывали).</i>")
 
         notes = str(res.get("notes") or "").strip()
         if notes:
             blocks.append(f"<blockquote>❗️ {html.escape(notes)}</blockquote>")
 
         full_text = "\n\n".join(blocks)
-        raw_pids = res.get("photo_ids", [])
+        for pid in res.get("photo_ids", []):
+            register_photo(pid, "ДЗ")
 
     sum_id = None
     if checklist_items and pro_ok:
@@ -1634,8 +1868,13 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
         }
         save_data(data)
 
-    valid_photo_msg_ids = {str(m["id"]) for m in fresh_msgs if m.get("photo_id")}
-    photo_ids = [str(p) for p in raw_pids if str(p) in valid_photo_msg_ids] if pro_ok else []
+    # Формируем список фото для автоматического прикрепления
+    photo_items = []
+    if pro_ok:
+        for mid_s, subj_lbl in collected_photo_ids[:10]:
+            m = msg_by_id.get(mid_s)
+            if m and m.get("photo_id"):
+                photo_items.append((m["photo_id"], subj_lbl))
 
     kb = tg_types.InlineKeyboardMarkup()
     kb.row(
@@ -1643,61 +1882,127 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
         tg_types.InlineKeyboardButton("· Послезавтра ·" if mode == "2" else "Послезавтра", callback_data="dz:2"),
         tg_types.InlineKeyboardButton("· Неделя ·" if mode == "week" else "Неделя", callback_data="dz:week"),
     )
-
-    action_row = []
-    if photo_ids:
-        unique_ids = list(dict.fromkeys(photo_ids))[:10]
-        ph_payload = ",".join(unique_ids)
-        while len(ph_payload) > 55 and unique_ids:
-            unique_ids.pop()
-            ph_payload = ",".join(unique_ids)
-        if unique_ids:
-            action_row.append(
-                tg_types.InlineKeyboardButton(f"📎 Фото ({len(unique_ids)})", callback_data=f"ph:{ph_payload}")
-            )
     if sum_id:
-        action_row.append(
-            tg_types.InlineKeyboardButton("✅ В личку", callback_data=f"dm:{sum_id}")
-        )
-    if action_row:
-        kb.row(*action_row)
-
+        kb.row(tg_types.InlineKeyboardButton("✅ В личку (чек-лист)", callback_data=f"dm:{sum_id}"))
     kb.row(
         tg_types.InlineKeyboardButton("🔄 Обновить", callback_data=f"dz:{mode}"),
         tg_types.InlineKeyboardButton("⬅️ Меню", callback_data="act_menu")
     )
-    return full_text.strip(), kb, None
+    return full_text.strip(), kb, photo_items, None
 
-def run_homework_flow(chat_id, msg_id, mode="1"):
+def send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items):
+    """Отправляет ДЗ с автоматически прикрепленными фото и возвращает список ID отправленных сообщений."""
+    sent_ids = []
+    try:
+        if len(photo_items) == 1 and len(full_text) <= 1020:
+            sent = bot.send_photo(
+                chat_id,
+                photo_items[0][0],
+                caption=full_text,
+                parse_mode="HTML",
+                reply_markup=kb,
+                message_thread_id=thread_id
+            )
+            sent_ids.append(sent.message_id)
+            return sent_ids
+
+        if len(photo_items) == 1:
+            p_sent = bot.send_photo(
+                chat_id,
+                photo_items[0][0],
+                caption=f"📎 <b>{html.escape(photo_items[0][1])}</b>",
+                parse_mode="HTML",
+                message_thread_id=thread_id
+            )
+            sent_ids.append(p_sent.message_id)
+        elif len(photo_items) > 1:
+            media = []
+            for pid, subj_lbl in photo_items[:10]:
+                cap = f"📎 <b>{html.escape(subj_lbl)}</b>" if subj_lbl else None
+                media.append(tg_types.InputMediaPhoto(pid, caption=cap, parse_mode="HTML"))
+            group_msgs = bot.send_media_group(chat_id, media, message_thread_id=thread_id)
+            sent_ids.extend([m.message_id for m in group_msgs])
+
+        txt_sent = bot.send_message(
+            chat_id,
+            full_text,
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+            message_thread_id=thread_id
+        )
+        sent_ids.append(txt_sent.message_id)
+        return sent_ids
+    except Exception:
+        # Фоллбэк: если Telegram не принял HTML или фото устарело
+        txt_sent = bot.send_message(
+            chat_id,
+            full_text,
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+            message_thread_id=thread_id
+        )
+        sent_ids.append(txt_sent.message_id)
+        return sent_ids
+
+def run_homework_flow(chat_id, thread_id, mode="1", replace_msg_id=None):
     data = load_data()
     c = get_chat(data, chat_id)
 
     if mode in ("2", "week") and not has_pro_access(c):
         text, kb = paywall_view("просмотр ДЗ на несколько дней вперед")
-        safe_edit(chat_id, msg_id, text, reply_markup=kb)
+        if replace_msg_id and safe_edit(chat_id, replace_msg_id, text, reply_markup=kb):
+            return
+        delete_prev_bot_msgs(chat_id, "dz")
+        sent = bot.send_message(chat_id, text, reply_markup=kb, message_thread_id=thread_id)
+        track_bot_msgs(chat_id, "dz", [sent.message_id])
         return
 
     if not c["messages"]:
-        safe_edit(
-            chat_id, msg_id,
+        empty_html = (
             "📭 <b>Архив пока пуст</b>\n\n"
             "<blockquote>Пишите домашку через двоеточие (<code>алгебра: №123</code>) "
-            "или подписывайте так фото — я всё запомню.</blockquote>",
-            reply_markup=back_kb()
+            "или сохраняйте вручную через <code>/save</code>.</blockquote>"
         )
+        if replace_msg_id and safe_edit(chat_id, replace_msg_id, empty_html, reply_markup=back_kb()):
+            return
+        delete_prev_bot_msgs(chat_id, "dz")
+        sent = bot.send_message(chat_id, empty_html, reply_markup=back_kb(), message_thread_id=thread_id)
+        track_bot_msgs(chat_id, "dz", [sent.message_id])
         return
 
     label = {"1": "на завтра", "2": "на послезавтра", "week": "на неделю"}.get(mode, "на завтра")
-    safe_edit(chat_id, msg_id, f"✦ <b>Собираю актуальное ДЗ {label}...</b>")
+    status_msg = bot.send_message(
+        chat_id,
+        f"✦ <b>Собираю актуальное ДЗ {label}...</b>",
+        message_thread_id=thread_id
+    )
 
     try:
-        full_text, kb, empty_msg = build_homework_summary(data, chat_id, mode=mode, is_auto=False)
+        full_text, kb, photo_items, empty_msg = build_homework_summary(data, chat_id, mode=mode, is_auto=False)
+        # Удаляем временный статус и старые сообщения /dz (плюс заменяемое сообщение, если не закреплено)
+        try:
+            bot.delete_message(chat_id, status_msg.message_id)
+        except Exception:
+            pass
+
+        delete_prev_bot_msgs(chat_id, "dz")
+        if replace_msg_id and replace_msg_id != c.get("last_pinned_dz_id"):
+            try:
+                bot.delete_message(chat_id, replace_msg_id)
+            except Exception:
+                pass
+
         if empty_msg:
-            safe_edit(chat_id, msg_id, empty_msg, reply_markup=back_kb())
+            sent = bot.send_message(chat_id, empty_msg, reply_markup=back_kb(), message_thread_id=thread_id)
+            track_bot_msgs(chat_id, "dz", [sent.message_id])
         else:
-            safe_edit(chat_id, msg_id, full_text, reply_markup=kb)
+            sent_ids = send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items)
+            track_bot_msgs(chat_id, "dz", sent_ids)
     except Exception as e:
-        safe_edit(chat_id, msg_id, f"❌ <b>Ошибка ИИ:</b>\n<code>{html.escape(str(e))}</code>", reply_markup=back_kb())
+        safe_edit(chat_id, status_msg.message_id, f"❌ <b>Ошибка ИИ:</b>\n<code>{html.escape(str(e))}</code>", reply_markup=back_kb())
+        track_bot_msgs(chat_id, "dz", [status_msg.message_id])
 
 # === АВТО-СВОДКА ДЛЯ ВСЕХ ЧАТОВ ===
 def auto_dz_loop():
@@ -1725,27 +2030,55 @@ def auto_dz_loop():
                     continue
 
                 try:
-                    full_text, kb, _ = build_homework_summary(data, int(cid), mode="1", is_auto=True)
+                    full_text, kb, photo_items, _ = build_homework_summary(data, int(cid), mode="1", is_auto=True)
                     if full_text:
                         tid = c.get("thread_id")
-                        sent = bot.send_message(
+                        delete_prev_bot_msgs(int(cid), "auto_dz")
+                        sent_ids = send_dz_bundle(
                             int(cid),
-                            full_text,
-                            parse_mode="HTML",
-                            reply_markup=kb,
-                            disable_web_page_preview=True,
-                            message_thread_id=int(tid) if tid else None
+                            int(tid) if tid else None,
+                            full_text, kb, photo_items
                         )
                         fresh_data = load_data()
                         get_chat(fresh_data, cid)["last_auto_dz"] = today_msk
                         save_data(fresh_data)
-                        safe_pin(int(cid), sent.message_id, "last_pinned_dz_id")
+                        track_bot_msgs(int(cid), "auto_dz", sent_ids)
+                        if sent_ids:
+                            safe_pin(int(cid), sent_ids[-1], "last_pinned_dz_id")
                         time.sleep(3)
                 except Exception as e:
                     print(f"Auto-DZ error for chat {cid}: {e}")
         except Exception as e:
             print(f"Auto-DZ loop error: {e}")
         time.sleep(30)
+
+# === СОХРАНЕНИЕ ЗАПИСИ В БАЗУ ДЗ (ОБЩАЯ ФУНКЦИЯ ДЛЯ АВТО И /SAVE) ===
+def store_homework_entry(chat_id, msg_id, author_id, author_name, text_content, photo_id=None):
+    now = now_local()
+    data = load_data()
+    c = get_chat(data, chat_id)
+    entry_id = c["next_id"]
+    c["next_id"] += 1
+
+    c["messages"].append({
+        "id": entry_id,
+        "date": f"{now.strftime('%d.%m')} ({DAYS_RU[now.weekday()][:2]}) {now.strftime('%H:%M')}",
+        "iso": now.strftime("%Y-%m-%d"),
+        "author": author_name,
+        "text": text_content,
+        "photo_id": photo_id,
+        "chat_id": chat_id,
+        "msg_id": msg_id
+    })
+
+    uid = str(author_id)
+    user_stat = c["stats"].get(uid, {"name": author_name, "count": 0})
+    user_stat["name"] = author_name
+    user_stat["count"] += 1
+    c["stats"][uid] = user_stat
+
+    save_data(data)
+    return entry_id
 
 # === АВТОПРИВЕТСТВИЕ ПРИ ДОБАВЛЕНИИ В НОВЫЙ ЧАТ ===
 @bot.my_chat_member_handler()
@@ -1838,10 +2171,12 @@ def cmd_admin(message):
 def cmd_pro(message):
     if not is_bot_owner(message.from_user.id):
         if message.chat.type != "private":
+            delete_prev_bot_msgs(message.chat.id, "pro")
             data = load_data()
             c = get_chat(data, message.chat.id)
             text, kb = group_pro_view(c, message.chat.id)
-            bot.reply_to(message, text, reply_markup=kb)
+            sent = bot.reply_to(message, text, reply_markup=kb)
+            track_bot_msgs(message.chat.id, "pro", [sent.message_id])
         return
 
     parts = (message.text or "").split()
@@ -1894,6 +2229,77 @@ def cmd_unpro(message):
     save_data(data)
     bot.reply_to(message, f"⚪️ Чат <code>{target_cid}</code> переведен на Free.")
 
+# === РУЧНОЕ СОХРАНЕНИЕ ДЗ И КОНТРОЛЬНЫХ (/SAVE) ===
+@bot.message_handler(commands=["save", "сохранить"])
+def cmd_save(message):
+    if message.chat.type == "private":
+        bot.reply_to(message, "Команда <code>/save</code> работает в чате класса.")
+        return
+
+    delete_prev_bot_msgs(message.chat.id, "save")
+    parts = (message.text or "").split(maxsplit=1)
+    extra = parts[1].strip() if len(parts) > 1 else ""
+    reply = message.reply_to_message
+
+    photo_id = None
+    if reply:
+        base_text = (reply.text or reply.caption or "").strip()
+        if reply.photo:
+            photo_id = reply.photo[-1].file_id
+        elif reply.document:
+            fname = reply.document.file_name or "файл"
+            base_text = f"{base_text} [Файл: {fname}]".strip()
+
+        if extra and base_text:
+            sep = " " if extra.endswith(":") else ": "
+            text_content = f"{extra}{sep}{base_text}"
+        elif extra:
+            text_content = extra if ":" in extra else f"{extra}: (задание на фото)" if photo_id else extra
+        elif base_text:
+            text_content = base_text
+        elif photo_id:
+            text_content = "ДЗ: (задание на фото)"
+        else:
+            sent = bot.reply_to(message, "⚠️ В этом сообщении нет текста или фото.")
+            track_bot_msgs(message.chat.id, "save", [sent.message_id])
+            return
+
+        src_msg = reply
+        author_id = reply.from_user.id if reply.from_user else message.from_user.id
+        author_name = (reply.from_user.first_name if reply.from_user else None) or message.from_user.first_name or "Ученик"
+    else:
+        if not extra:
+            sent = bot.reply_to(
+                message,
+                "💾 <b>Как использовать /save:</b>\n\n"
+                "• Ответь (Reply) командой <code>/save</code> на любое сообщение или фото\n"
+                "• Ответь <code>/save физика</code> на фото без подписи\n"
+                "• Или напиши сразу: <code>/save химия: §12</code>"
+            )
+            track_bot_msgs(message.chat.id, "save", [sent.message_id])
+            return
+        text_content = extra
+        src_msg = message
+        author_id = message.from_user.id
+        author_name = message.from_user.first_name or "Ученик"
+
+    entry_id = store_homework_entry(
+        message.chat.id, src_msg.message_id,
+        author_id, author_name, text_content, photo_id=photo_id
+    )
+    react(src_msg, "💾")
+
+    ph_note = " <i>(+ фото)</i>" if photo_id else ""
+    sent = bot.reply_to(message, f"💾 <b>Сохранено в базу ДЗ</b> (<code>#{entry_id}</code>){ph_note}")
+    track_bot_msgs(message.chat.id, "save", [sent.message_id])
+
+    # Параллельно проверяем, нет ли в сохраненном сообщении контрольной
+    threading.Thread(
+        target=extract_test_async,
+        args=(text_content, message.chat.id, src_msg.message_id, False),
+        daemon=True
+    ).start()
+
 # === ОСНОВНЫЕ КОМАНДЫ ===
 @bot.message_handler(commands=["start", "menu"])
 def cmd_menu(message):
@@ -1902,20 +2308,12 @@ def cmd_menu(message):
         bot.reply_to(message, text, reply_markup=kb, disable_web_page_preview=True)
         return
 
+    delete_prev_bot_msgs(message.chat.id, "menu")
     data = load_data()
     c = get_chat(data, message.chat.id)
-    old_menu_id = c.get("last_menu_msg_id")
-    if old_menu_id:
-        try:
-            bot.delete_message(message.chat.id, old_menu_id)
-        except Exception:
-            pass
-
     text, kb = group_menu_view(c)
     sent = bot.reply_to(message, text, reply_markup=kb, disable_web_page_preview=True)
-    data = load_data()
-    get_chat(data, message.chat.id)["last_menu_msg_id"] = sent.message_id
-    save_data(data)
+    track_bot_msgs(message.chat.id, "menu", [sent.message_id])
 
 @bot.message_handler(commands=["checklists"])
 def cmd_checklists(message):
@@ -1939,6 +2337,7 @@ def cmd_setup(message):
         bot.reply_to(message, "🛡 Менять настройки могут только администраторы чата.")
         return
 
+    delete_prev_bot_msgs(message.chat.id, "setup")
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) > 1 and parts[1].strip():
         cls = parts[1].strip()[:24]
@@ -1953,16 +2352,18 @@ def cmd_setup(message):
             if message.message_thread_id else ""
         )
         text, kb = setup_view(c, message.message_thread_id)
-        bot.reply_to(
+        sent = bot.reply_to(
             message,
             f"✅ <b>Готово!</b> Запомнил класс <b>{html.escape(cls)}</b>{scope_note}.\n\n{text}",
             reply_markup=kb
         )
+        track_bot_msgs(message.chat.id, "setup", [sent.message_id])
         return
 
     save_data(data)
     text, kb = setup_view(c, message.message_thread_id)
-    bot.reply_to(message, text, reply_markup=kb)
+    sent = bot.reply_to(message, text, reply_markup=kb)
+    track_bot_msgs(message.chat.id, "setup", [sent.message_id])
 
 @bot.message_handler(commands=["id"])
 def cmd_id(message):
@@ -1975,30 +2376,34 @@ def cmd_dz(message):
         text, kb = dm_home_view()
         bot.reply_to(message, "Эта команда работает в чате класса 👇\n\n" + text, reply_markup=kb)
         return
-    status_msg = bot.reply_to(message, "✦ <b>Запускаю сборку...</b>")
-    run_homework_flow(status_msg.chat.id, status_msg.message_id, mode="1")
+    run_homework_flow(message.chat.id, message.message_thread_id, mode="1")
 
 @bot.message_handler(commands=["base", "база"])
 def cmd_base(message):
     if message.chat.type == "private":
         return
+    delete_prev_bot_msgs(message.chat.id, "base")
     data = load_data()
     c = get_chat(data, message.chat.id)
     text, kb = build_base_view(c, message.chat.id, page=0)
-    bot.reply_to(message, text, reply_markup=kb, disable_web_page_preview=True)
+    sent = bot.reply_to(message, text, reply_markup=kb, disable_web_page_preview=True)
+    track_bot_msgs(message.chat.id, "base", [sent.message_id])
 
 @bot.message_handler(commands=["tests", "контрольные"])
 def cmd_tests(message):
     if message.chat.type == "private":
         return
+    delete_prev_bot_msgs(message.chat.id, "tests")
     data = load_data()
     c = get_chat(data, message.chat.id)
     if not has_pro_access(c):
         text, kb = paywall_view("трекер контрольных и дедлайнов")
-        bot.reply_to(message, text, reply_markup=kb)
+        sent = bot.reply_to(message, text, reply_markup=kb)
+        track_bot_msgs(message.chat.id, "tests", [sent.message_id])
         return
     text, kb = build_tests_view(data, message.chat.id)
-    bot.reply_to(message, text, reply_markup=kb, disable_web_page_preview=True)
+    sent = bot.reply_to(message, text, reply_markup=kb, disable_web_page_preview=True)
+    track_bot_msgs(message.chat.id, "tests", [sent.message_id])
 
 @bot.message_handler(commands=["addtest"])
 def cmd_addtest(message):
@@ -2050,9 +2455,11 @@ def cmd_addtest(message):
 def cmd_top(message):
     if message.chat.type == "private":
         return
+    delete_prev_bot_msgs(message.chat.id, "top")
     data = load_data()
     c = get_chat(data, message.chat.id)
-    bot.reply_to(message, format_top_text(c), reply_markup=back_kb())
+    sent = bot.reply_to(message, format_top_text(c), reply_markup=back_kb())
+    track_bot_msgs(message.chat.id, "top", [sent.message_id])
 
 @bot.message_handler(commands=["del"])
 def cmd_del(message):
@@ -2207,9 +2614,13 @@ def cmd_ask(message):
         bot.reply_to(message, "💬 Напиши вопрос после команды, например: <code>/ask когда контрольная?</code>")
         return
 
+    delete_prev_bot_msgs(message.chat.id, "ask")
     status_msg = bot.reply_to(message, "🔎 <b>Ищу ответ в базе и расписании...</b>")
+    track_bot_msgs(message.chat.id, "ask", [status_msg.message_id])
+
     cls = c.get("class_name") or "класса"
     history_text = "\n".join([f"[{m['date']}] {m['author']}: {m['text']}" for m in c["messages"]])
+    tests_text = "\n".join([f"[{t['date']}] {t['subject']}: {t['title']}" for t in c.get("tests", [])])
 
     prompt = f"""
 Ты — умный помощник класса {cls}. Сегодня: {now_local().strftime('%d.%m.%Y')} ({DAYS_RU[now_local().weekday()]}).
@@ -2217,6 +2628,9 @@ def cmd_ask(message):
 
 Расписание:
 {c['schedule']}
+
+Контрольные и дедлайны:
+{tests_text or 'нет'}
 
 История ДЗ:
 {history_text}
@@ -2236,6 +2650,7 @@ def handle_callbacks(call):
     msg_id = call.message.message_id
     thread_id = call.message.message_thread_id
     cb = call.data or ""
+    is_media_msg = bool(call.message.photo or call.message.document)
 
     if cb == "noop":
         bot.answer_callback_query(call.id)
@@ -2367,7 +2782,19 @@ def handle_callbacks(call):
         data = load_data()
         c = get_chat(data, chat_id)
         text, kb = group_menu_view(c)
-        safe_edit(chat_id, msg_id, text, reply_markup=kb)
+        if is_media_msg or msg_id in c["last_bot_msgs"].get("dz", []):
+            delete_prev_bot_msgs(chat_id, "dz")
+            delete_prev_bot_msgs(chat_id, "menu")
+            if msg_id != c.get("last_pinned_dz_id"):
+                try:
+                    bot.delete_message(chat_id, msg_id)
+                except Exception:
+                    pass
+            sent = bot.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True, message_thread_id=thread_id)
+            track_bot_msgs(chat_id, "menu", [sent.message_id])
+        else:
+            safe_edit(chat_id, msg_id, text, reply_markup=kb)
+            track_bot_msgs(chat_id, "menu", [msg_id])
 
     elif cb.startswith("setup:"):
         act = cb.split(":")[1]
@@ -2427,7 +2854,7 @@ def handle_callbacks(call):
     elif cb in ("act_dz", "dz:1", "dz:2", "dz:week"):
         bot.answer_callback_query(call.id)
         mode = "1" if cb == "act_dz" else cb.split(":")[1]
-        run_homework_flow(chat_id, msg_id, mode=mode)
+        run_homework_flow(chat_id, thread_id, mode=mode, replace_msg_id=msg_id)
 
     elif cb.startswith("base:"):
         bot.answer_callback_query(call.id)
@@ -2476,34 +2903,9 @@ def handle_callbacks(call):
         safe_edit(chat_id, msg_id, text, reply_markup=kb)
         bot.answer_callback_query(call.id, f"🗑 Дедлайн #{tid} удален")
 
-    elif cb.startswith("ph:"):
-        bot.answer_callback_query(call.id)
-        id_list = [x for x in cb[3:].split(",") if x.isdigit()]
-        data = load_data()
-        c = get_chat(data, chat_id)
-        msg_map = {str(m["id"]): m for m in c["messages"] if m.get("photo_id")}
-        selected = [msg_map[i] for i in id_list if i in msg_map]
-
-        if not selected:
-            bot.send_message(chat_id, "⚠️ Фото уже не найдены в базе.", message_thread_id=thread_id)
-            return
-
-        try:
-            if len(selected) == 1:
-                m = selected[0]
-                cap = f"📎 Фото к ДЗ <code>#{m['id']}</code> · <b>{html.escape(m['author'])}</b> ({m['date']})"
-                bot.send_photo(chat_id, m["photo_id"], caption=cap, message_thread_id=thread_id)
-            else:
-                media = []
-                for idx, m in enumerate(selected[:10]):
-                    cap = f"📎 Фото к ДЗ ({len(selected[:10])} шт.)" if idx == 0 else None
-                    media.append(tg_types.InputMediaPhoto(m["photo_id"], caption=cap, parse_mode="HTML"))
-                bot.send_media_group(chat_id, media, message_thread_id=thread_id)
-        except Exception as e:
-            bot.send_message(chat_id, f"❌ Не удалось отправить фото: <code>{html.escape(str(e))}</code>", message_thread_id=thread_id)
-
     elif cb == "act_sched":
         bot.answer_callback_query(call.id)
+        delete_prev_bot_msgs(chat_id, "sched")
         data = load_data()
         c = get_chat(data, chat_id)
         cls = c.get("class_name") or "класса"
@@ -2516,11 +2918,12 @@ def handle_callbacks(call):
             )
         if os.path.exists(img_file):
             with open(img_file, "rb") as photo:
-                bot.send_photo(
+                sent = bot.send_photo(
                     chat_id, photo,
                     caption=f"✦ <b>Расписание · {html.escape(cls)}</b>\n<i>Обновлено: {c.get('schedule_updated', '—')}</i>",
                     message_thread_id=thread_id
                 )
+            track_bot_msgs(chat_id, "sched", [sent.message_id])
         else:
             safe_edit(
                 chat_id, msg_id,
@@ -2574,7 +2977,8 @@ def handle_callbacks(call):
         text = (
             "❓ <b>Команды ассистента</b>\n\n"
             "• <code>/menu</code> — главная панель\n"
-            "• <code>/dz</code> — ДЗ (завтра / послезавтра / неделя + чек-лист)\n"
+            "• <code>/dz</code> — ДЗ (завтра / послезавтра / неделя + авто-фото)\n"
+            "• <code>/save</code> — вручную сохранить сообщение/фото в базу\n"
             "• <code>/tests</code> — контрольные и дедлайны\n"
             "• <code>/addtest</code> — добавить к/р вручную\n"
             "• <code>/base</code> — база ДЗ с удалением кнопками\n"
@@ -2582,21 +2986,22 @@ def handle_callbacks(call):
             "• <code>/raspisanie</code> — ответь на <b>.xlsx</b> или фото\n"
             "• <code>/ask вопрос</code> — спросить ИИ по базе\n"
             "• <code>/setup 10-2</code> — настройка класса и ветки\n\n"
-            "<i>💡 Чтобы я запомнил текст или фото, пиши предмет с двоеточием (<code>алгебра:</code>).</i>"
+            "<i>💡 ДЗ пиши через <code>предмет: задание</code>. Контрольные бот ловит сам даже без двоеточия.</i>"
         )
         safe_edit(chat_id, msg_id, text, reply_markup=back_kb())
 
     else:
         bot.answer_callback_query(call.id)
 
-# === ПРОСЛУШИВАНИЕ ЧАТОВ ===
-@bot.message_handler(content_types=["text", "photo"])
+# === ПРОСЛУШИВАНИЕ ЧАТОВ (СТРОГИЙ ФИЛЬТР ДЗ + УМНЫЙ ПОИСК К/Р БЕЗ ДВОЕТОЧИЯ) ===
+@bot.message_handler(content_types=["text", "photo", "document"])
 def log_messages(message):
     if message.chat.type == "private":
         return
     if message.text and message.text.startswith("/"):
         return
 
+    # Ожидание ввода названия класса после кнопки в /setup
     key = (message.chat.id, message.from_user.id)
     if message.text and key in AWAITING_CLASS:
         ts = AWAITING_CLASS.pop(key)
@@ -2610,8 +3015,10 @@ def log_messages(message):
                 if message.message_thread_id and not c.get("thread_id"):
                     c["thread_id"] = message.message_thread_id
                 save_data(data)
+                delete_prev_bot_msgs(message.chat.id, "setup")
                 text, kb = setup_view(c, message.message_thread_id)
-                bot.reply_to(message, f"✅ Класс обновлен на <b>{html.escape(cls)}</b>.\n\n{text}", reply_markup=kb)
+                sent = bot.reply_to(message, f"✅ Класс обновлен на <b>{html.escape(cls)}</b>.\n\n{text}", reply_markup=kb)
+                track_bot_msgs(message.chat.id, "setup", [sent.message_id])
                 return
 
     data = load_data()
@@ -2629,66 +3036,47 @@ def log_messages(message):
         if now_ts - MEDIA_GROUP_CAPTIONS[k][1] > 120:
             MEDIA_GROUP_CAPTIONS.pop(k, None)
 
-    if ":" in text_content:
+    is_hw = False
+    if is_homework_message(text_content, c):
+        is_hw = True
         if is_photo and mg_id:
             MEDIA_GROUP_CAPTIONS[mg_id] = (text_content, now_ts)
+    elif is_photo and mg_id and mg_id in MEDIA_GROUP_CAPTIONS:
+        text_content = MEDIA_GROUP_CAPTIONS[mg_id][0]
+        is_hw = True
+
+    if is_hw:
+        photo_id = None
+        if is_photo:
+            if has_pro_access(c):
+                photo_id = message.photo[-1].file_id
+                # Не распознаем текст с фото — просто прикрепляем картинку
+                if text_content.endswith(":"):
+                    text_content = f"{text_content} (задание на фото)"
+            else:
+                text_content = f"{text_content} [Фото — доступно в Pro]".strip()
+
+        author_name = message.from_user.first_name or "Ученик"
+        store_homework_entry(
+            message.chat.id, message.message_id,
+            message.from_user.id, author_name, text_content, photo_id=photo_id
+        )
+        react(message, "⚡️" if (is_photo and photo_id) else "👀")
+
+        # Также проверяем на контрольную/дедлайн
+        threading.Thread(
+            target=extract_test_async,
+            args=(text_content, message.chat.id, message.message_id, False),
+            daemon=True
+        ).start()
     else:
-        if is_photo and mg_id and mg_id in MEDIA_GROUP_CAPTIONS:
-            text_content = MEDIA_GROUP_CAPTIONS[mg_id][0]
-        else:
-            return
-
-    photo_id = None
-    if is_photo:
-        if has_pro_access(c):
-            photo_id = message.photo[-1].file_id
-            try:
-                file_info = bot.get_file(photo_id)
-                downloaded = bot.download_file(file_info.file_path)
-                resp = ask_gemini([
-                    "Кратко и точно перепиши домашнее задание с этого фото (предмет, номера, страницы, суть). Без воды.",
-                    ai_types.Part.from_bytes(data=downloaded, mime_type="image/jpeg")
-                ])
-                text_content = f"{text_content} [С фото: {resp.text}]".strip()
-            except Exception:
-                text_content = f"{text_content} [Прикреплено фото]".strip()
-        else:
-            text_content = f"{text_content} [Фото — распознавание в Pro]".strip()
-
-    if not text_content:
-        return
-
-    now = now_local()
-    data = load_data()
-    c = get_chat(data, message.chat.id)
-    author_name = message.from_user.first_name or "Ученик"
-    uid = str(message.from_user.id)
-
-    c["messages"].append({
-        "id": c["next_id"],
-        "date": f"{now.strftime('%d.%m')} ({DAYS_RU[now.weekday()][:2]}) {now.strftime('%H:%M')}",
-        "iso": now.strftime("%Y-%m-%d"),
-        "author": author_name,
-        "text": text_content,
-        "photo_id": photo_id,
-        "chat_id": message.chat.id,
-        "msg_id": message.message_id
-    })
-    c["next_id"] += 1
-
-    user_stat = c["stats"].get(uid, {"name": author_name, "count": 0})
-    user_stat["name"] = author_name
-    user_stat["count"] += 1
-    c["stats"][uid] = user_stat
-
-    save_data(data)
-    react(message, "⚡️" if (is_photo and photo_id) else "👀")
-
-    threading.Thread(
-        target=extract_test_async,
-        args=(text_content, message.chat.id, message.message_id),
-        daemon=True
-    ).start()
+        # Даже без двоеточия проверяем сообщение на контрольные / проверочные работы
+        if text_content and might_be_test_message(text_content):
+            threading.Thread(
+                target=extract_test_async,
+                args=(text_content, message.chat.id, message.message_id, True),
+                daemon=True
+            ).start()
 
 # === ЗАПУСК И ВЕБ-СЕРВЕР ===
 app = Flask(__name__)
@@ -2725,6 +3113,7 @@ def init_bot():
     group_cmds = [
         tg_types.BotCommand("menu", "Главная панель класса"),
         tg_types.BotCommand("dz", "ДЗ на завтра / послезавтра / неделю"),
+        tg_types.BotCommand("save", "Сохранить сообщение/фото в базу ДЗ"),
         tg_types.BotCommand("tests", "Контрольные и дедлайны"),
         tg_types.BotCommand("base", "База ДЗ"),
         tg_types.BotCommand("top", "Топ спасителей класса"),
