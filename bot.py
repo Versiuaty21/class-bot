@@ -2343,64 +2343,6 @@ def send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items):
         sent_ids.append(txt_sent.message_id)
         return sent_ids
 
-def run_homework_flow(chat_id, thread_id, mode="1", replace_msg_id=None):
-    data = load_data()
-    prune_expired_homework(data, chat_id)
-    c = get_chat(data, chat_id)
-
-    if mode in ("2", "week") and not has_pro_access(c):
-        text, kb = paywall_view("просмотр ДЗ на несколько дней вперед")
-        if replace_msg_id and safe_edit(chat_id, replace_msg_id, text, reply_markup=kb):
-            return
-        delete_prev_bot_msgs(chat_id, "dz")
-        sent = bot.send_message(chat_id, text, reply_markup=kb, message_thread_id=thread_id)
-        track_bot_msgs(chat_id, "dz", [sent.message_id])
-        return
-
-    if not c["messages"] and not c["tests"]:
-        empty_html = (
-            "📭 <b>Актуальных ДЗ и контрольных пока нет</b>\n\n"
-            "<blockquote>Прошедшие уроки удаляются автоматически. "
-            "Пишите домашку через двоеточие (<code>алгебра: №123</code>) или сохраняйте через <code>/save</code>.</blockquote>"
-        )
-        if replace_msg_id and safe_edit(chat_id, replace_msg_id, empty_html, reply_markup=back_kb()):
-            return
-        delete_prev_bot_msgs(chat_id, "dz")
-        sent = bot.send_message(chat_id, empty_html, reply_markup=back_kb(), message_thread_id=thread_id)
-        track_bot_msgs(chat_id, "dz", [sent.message_id])
-        return
-
-    label = {"1": "на завтра", "2": "на послезавтра", "week": "на неделю"}.get(mode, "на завтра")
-    status_msg = bot.send_message(
-        chat_id,
-        f"✦ <b>Собираю актуальное ДЗ {label}...</b>",
-        message_thread_id=thread_id
-    )
-
-    try:
-        full_text, kb, photo_items, empty_msg = build_homework_summary(data, chat_id, mode=mode, is_auto=False)
-        try:
-            bot.delete_message(chat_id, status_msg.message_id)
-        except Exception:
-            pass
-
-        delete_prev_bot_msgs(chat_id, "dz")
-        if replace_msg_id and replace_msg_id != c.get("last_pinned_dz_id"):
-            try:
-                bot.delete_message(chat_id, replace_msg_id)
-            except Exception:
-                pass
-
-        if empty_msg:
-            sent = bot.send_message(chat_id, empty_msg, reply_markup=back_kb(), message_thread_id=thread_id)
-            track_bot_msgs(chat_id, "dz", [sent.message_id])
-        else:
-            sent_ids = send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items)
-            track_bot_msgs(chat_id, "dz", sent_ids)
-    except Exception as e:
-        safe_edit(chat_id, status_msg.message_id, f"❌ <b>Ошибка ИИ:</b>\n<code>{html.escape(str(e))}</code>", reply_markup=back_kb())
-        track_bot_msgs(chat_id, "dz", [status_msg.message_id])
-
 # === АВТО-ДЗ И ФОНОВАЯ ЧИСТКА ПРОШЕДШИХ УРОКОВ ===
 def auto_dz_loop():
     tick = 0
