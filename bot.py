@@ -2296,40 +2296,39 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
     return full_text.strip(), kb, photo_items, None
 
 def send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items):
+    """
+    Отправляет ДЗ. Если есть фото — формирует альбом или прикрепляет к тексту.
+    Если несколько фото для одного предмета — отправляются одним альбомом.
+    """
     sent_ids = []
     try:
-        if len(photo_items) == 1 and len(full_text) <= 1020:
-            sent = bot.send_photo(
-                chat_id,
-                photo_items[0][0],
-                caption=full_text,
-                parse_mode="HTML",
-                reply_markup=kb,
-                message_thread_id=thread_id
-            )
-            sent_ids.append(sent.message_id)
-            return sent_ids
+        # Группируем фото по названиям предметов (чтобы Информатика была одним альбомом)
+        photos_by_subject = {}
+        for pid, label in photo_items:
+            if label not in photos_by_subject:
+                photos_by_subject[label] = []
+            photos_by_subject[label].append(pid)
 
-        if len(photo_items) == 1:
-            p_sent = bot.send_photo(
-                chat_id,
-                photo_items[0][0],
-                caption=f"📎 <b>{html.escape(photo_items[0][1])}</b>",
-                parse_mode="HTML",
-                message_thread_id=thread_id
-            )
-            sent_ids.append(p_sent.message_id)
-        elif len(photo_items) > 1:
-            media = []
-            for pid, subj_lbl in photo_items[:10]:
-                cap = f"📎 <b>{html.escape(subj_lbl)}</b>" if subj_lbl else None
-                media.append(tg_types.InputMediaPhoto(pid, caption=cap, parse_mode="HTML"))
-            group_msgs = bot.send_media_group(chat_id, media, message_thread_id=thread_id)
-            sent_ids.extend([m.message_id for m in group_msgs])
+        # Если есть альбомы (предметы с несколькими фото)
+        album_subjects = []
+        for label, pids in photos_by_subject.items():
+            if len(pids) > 1:
+                media = [tg_types.InputMediaPhoto(pid, caption=f"📎 {html.escape(label)}") for pid in pids]
+                # Первое фото в альбоме должно иметь описание, остальные — нет (или краткое)
+                group_msgs = bot.send_media_group(chat_id, media, message_thread_id=thread_id)
+                sent_ids.extend([m.message_id for m in group_msgs])
+                album_subjects.append(label)
 
+        # Формируем текст ДЗ, исключая те предметы, которые уже ушли в альбомы
+        final_text = full_text
+        for label in album_subjects:
+            # Удаляем из текста упоминание этого предмета, так как оно уже в альбоме
+            final_text = final_text.replace(f"📎 {html.escape(label)}", "")
+
+        # Отправляем основной текст с кнопками
         txt_sent = bot.send_message(
             chat_id,
-            full_text,
+            final_text,
             parse_mode="HTML",
             reply_markup=kb,
             disable_web_page_preview=True,
@@ -2337,15 +2336,10 @@ def send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items):
         )
         sent_ids.append(txt_sent.message_id)
         return sent_ids
-    except Exception:
-        txt_sent = bot.send_message(
-            chat_id,
-            full_text,
-            parse_mode="HTML",
-            reply_markup=kb,
-            disable_web_page_preview=True,
-            message_thread_id=thread_id
-        )
+    except Exception as e:
+        print(f"Error in send_dz_bundle: {e}")
+        # Фоллбэк: просто отправляем текст без фото
+        txt_sent = bot.send_message(chat_id, full_text, parse_mode="HTML", reply_markup=kb, message_thread_id=thread_id)
         sent_ids.append(txt_sent.message_id)
         return sent_ids
 
