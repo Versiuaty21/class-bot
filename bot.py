@@ -97,8 +97,6 @@ SUBJECT_EXACT = {
     "доп", "дз", "финграм"
 }
 
-# Группы предметов для точной привязки ДЗ к урокам в расписании
-# ВАЖНО: физкультура (pe) проверяется раньше физики (physics)!
 SUBJECT_GROUPS = [
     ("pe", ("физкульт", "физр", "физ-р", "спорт"), {"фк"}),
     ("physics", ("физик",), {"физ"}),
@@ -873,7 +871,7 @@ def find_font_paths():
             )
             bold = "/tmp/Roboto-Bold.ttf"
         except Exception:
-            bold = reg
+            pass
 
     return reg, bold
 
@@ -1317,7 +1315,7 @@ def parse_xlsx_to_text(file_bytes, target_class=""):
                 meta_str = " | ".join(meta)
                 lines.append(f"{meta_str} || ПРЕДМЕТ: {subj or '[ПУСТО]'} || КАБ: {room}")
 
-            sliced_blocks.append("\n".join(lines))
+            sliced_blocks.append("\n\n".join(lines))
         else:
             fb = [f"=== ЛИСТ: {name} ==="]
             for row in grid:
@@ -1326,7 +1324,7 @@ def parse_xlsx_to_text(file_bytes, target_class=""):
                     vals.pop()
                 if any(vals):
                     fb.append(" | ".join(vals))
-            fallback_blocks.append("\n".join(fb))
+            fallback_blocks.append("\n\n".join(fb))
 
     return "\n\n".join(sliced_blocks) if sliced_blocks else "\n\n".join(fallback_blocks)
 
@@ -1390,7 +1388,7 @@ def paywall_view(feature_name="эта функция"):
         f"</blockquote>\n\n"
         f"<b>Что открывается в Pro:</b>\n"
         f"• Авто-таблица расписания из Excel без водяного знака\n"
-        f"• Авто-прикрепление фото к ДЗ\n"
+        f"• Авто-прикрепление фото к сводке ДЗ\n"
         f"• Ежедневное Авто-ДЗ в чат\n"
         f"• ДЗ на «Послезавтра» и «Неделю» + чек-лист в ЛС\n"
         f"• Трекер контрольных и ИИ-поиск <code>/ask</code>"
@@ -1401,7 +1399,7 @@ def paywall_view(feature_name="эта функция"):
     return text, kb
 
 def group_pro_view(c, chat_id):
-    status, days_left, until_str = get_plan_status(c)
+    status, days_left, _ = get_plan_status(c)
     cls = html.escape(c.get("class_name") or "чат")
 
     if status == "pro":
@@ -1560,10 +1558,10 @@ def dm_guide_view():
         "<code>/setup 10-2</code> <i>(вместо 10-2 укажи ваш класс)</i>\n"
         "Бот сам привяжется к этой ветке и запомнит класс.\n\n"
         "<b>Шаг 3 · Загрузи расписание</b>\n"
-        "Ответь (Reply) командой <code>/raspisanie</code> на школьный файл <b>.xlsx</b>, PDF или фото.\n\n"
+        "Ответь (Reply) командой <code>/raspisanie</code> на файл Excel с расписанием\n\n"
         "<b>Шаг 4 · Пишите ДЗ через двоеточие</b>\n"
         "<blockquote><code>русский: упр. 142</code>\n<code>алгебра:</code> + прикрепленное фото доски</blockquote>\n"
-        "Если кто-то забыл двоеточие — просто ответь на сообщение командой <code>/save</code>."
+        "Если кто-то забыл двоеточие — просто ответьте на сообщение командой <code>/save</code>."
     )
     kb = tg_types.InlineKeyboardMarkup()
     url = add_to_group_url()
@@ -2110,7 +2108,7 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
                 link_str = f' <a href="{link}">→</a>' if link else ""
                 line = f"{emoji} <b>{html.escape(subj)}:</b> {html.escape(hw)}{link_str}"
 
-                # Прикрепляем контрольную к этому же предмету, если она в этот день
+                # Привязываем контрольную к этому же предмету, если она в этот день
                 for t in day_tests:
                     if t["id"] not in used_test_ids and match_test_to_subject(t.get("subject", ""), subj):
                         used_test_ids.add(t["id"])
@@ -2296,39 +2294,44 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
     return full_text.strip(), kb, photo_items, None
 
 def send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items):
-    """
-    Отправляет ДЗ. Если есть фото — формирует альбом или прикрепляет к тексту.
-    Если несколько фото для одного предмета — отправляются одним альбомом.
-    """
     sent_ids = []
     try:
-        # Группируем фото по названиям предметов (чтобы Информатика была одним альбомом)
-        photos_by_subject = {}
-        for pid, label in photo_items:
-            if label not in photos_by_subject:
-                photos_by_subject[label] = []
-            photos_by_subject[label].append(pid)
+        # Если есть только одно фото и текст короткий - шлем одним сообщением с подписью
+        if len(photo_items) == 1 and len(full_text) <= 1020:
+            sent = bot.send_photo(
+                chat_id,
+                photo_items[0][0],
+                caption=full_text,
+                parse_mode="HTML",
+                reply_markup=kb,
+                message_thread_id=thread_id
+            )
+            sent_ids.append(sent.message_id)
+            return sent_ids
 
-        # Если есть альбомы (предметы с несколькими фото)
-        album_subjects = []
-        for label, pids in photos_by_subject.items():
-            if len(pids) > 1:
-                media = [tg_types.InputMediaPhoto(pid, caption=f"📎 {html.escape(label)}") for pid in pids]
-                # Первое фото в альбоме должно иметь описание, остальные — нет (или краткое)
-                group_msgs = bot.send_media_group(chat_id, media, message_thread_id=thread_id)
-                sent_ids.extend([m.message_id for m in group_msgs])
-                album_subjects.append(label)
+        # Если есть одно фото - шлем его отдельно с подписью предмета
+        if len(photo_items) == 1:
+            p_sent = bot.send_photo(
+                chat_id,
+                photo_items[0][0],
+                caption=f"📎 <b>{html.escape(photo_items[0][1])}</b>",
+                parse_mode="HTML",
+                message_thread_id=thread_id
+            )
+            sent_ids.append(p_sent.message_id)
+        # Если несколько фото - шлем их одним альбомом (Media Group)
+        elif len(photo_items) > 1:
+            media = []
+            for pid, subj_lbl in photo_items[:10]:
+                cap = f"📎 <b>{html.escape(subj_lbl)}</b>" if subj_lbl else None
+                media.append(tg_types.InputMediaPhoto(pid, caption=cap, parse_mode="HTML"))
+            group_msgs = bot.send_media_group(chat_id, media, message_thread_id=thread_id)
+            sent_ids.extend([m.message_id for m in group_msgs])
 
-        # Формируем текст ДЗ, исключая те предметы, которые уже ушли в альбомы
-        final_text = full_text
-        for label in album_subjects:
-            # Удаляем из текста упоминание этого предмета, так как оно уже в альбоме
-            final_text = final_text.replace(f"📎 {html.escape(label)}", "")
-
-        # Отправляем основной текст с кнопками
+        # Текстовая сводка всегда идет отдельным сообщением (или альбомом с текстом, если фото мало)
         txt_sent = bot.send_message(
             chat_id,
-            final_text,
+            full_text,
             parse_mode="HTML",
             reply_markup=kb,
             disable_web_page_preview=True,
@@ -2336,12 +2339,75 @@ def send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items):
         )
         sent_ids.append(txt_sent.message_id)
         return sent_ids
-    except Exception as e:
-        print(f"Error in send_dz_bundle: {e}")
-        # Фоллбэк: просто отправляем текст без фото
-        txt_sent = bot.send_message(chat_id, full_text, parse_mode="HTML", reply_markup=kb, message_thread_id=thread_id)
+    except Exception:
+        txt_sent = bot.send_message(
+            chat_id,
+            full_text,
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+            message_thread_id=thread_id
+        )
         sent_ids.append(txt_sent.message_id)
         return sent_ids
+
+def run_homework_flow(chat_id, thread_id, mode="1", replace_msg_id=None):
+    data = load_data()
+    prune_expired_homework(data, chat_id)
+    c = get_chat(data, chat_id)
+
+    if mode in ("2", "week") and not has_pro_access(c):
+        text, kb = paywall_view("просмотр ДЗ на несколько дней вперед")
+        if replace_msg_id and safe_edit(chat_id, replace_msg_id, text, reply_markup=kb):
+            return
+        delete_prev_bot_msgs(chat_id, "dz")
+        sent = bot.send_message(chat_id, text, reply_markup=kb, message_thread_id=thread_id)
+        track_bot_msgs(chat_id, "dz", [sent.message_id])
+        return
+
+    if not c["messages"] and not c["tests"]:
+        empty_html = (
+            "📭 <b>Актуальных ДЗ и контрольных пока нет</b>\n\n"
+            "<blockquote>Прошедшие уроки удаляются автоматически. "
+            "Пишите домашку через двоеточие (<code>алгебра: №123</code>) или сохраняйте через <code>/save</code>.</blockquote>"
+        )
+        if replace_msg_id and safe_edit(chat_id, replace_msg_id, empty_html, reply_markup=back_kb()):
+            return
+        delete_prev_bot_msgs(chat_id, "dz")
+        sent = bot.send_message(chat_id, empty_html, reply_markup=back_kb(), message_thread_id=thread_id)
+        track_bot_msgs(chat_id, "dz", [sent.message_id])
+        return
+
+    label = {"1": "на завтра", "2": "на послезавтра", "week": "на неделю"}.get(mode, "на завтра")
+    status_msg = bot.send_message(
+        chat_id,
+        f"✦ <b>Собираю актуальное ДЗ {label}...</b>",
+        message_thread_id=thread_id
+    )
+
+    try:
+        full_text, kb, photo_items, empty_msg = build_homework_summary(data, chat_id, mode=mode, is_auto=False)
+        try:
+            bot.delete_message(chat_id, status_msg.message_id)
+        except Exception:
+            pass
+
+        delete_prev_bot_msgs(chat_id, "dz")
+        if replace_msg_id and replace_msg_id != c.get("last_pinned_dz_id"):
+            try:
+                bot.delete_message(chat_id, replace_msg_id)
+            except Exception:
+                pass
+
+        if empty_msg:
+            sent = bot.send_message(chat_id, empty_msg, reply_markup=back_kb(), message_thread_id=thread_id)
+            track_bot_msgs(chat_id, "dz", [sent.message_id])
+        else:
+            sent_ids = send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items)
+            track_bot_msgs(chat_id, "dz", sent_ids)
+    except Exception as e:
+        safe_edit(chat_id, status_msg.message_id, f"❌ <b>Ошибка ИИ:</b>\n<code>{html.escape(str(e))}</code>", reply_markup=back_kb())
+        track_bot_msgs(chat_id, "dz", [status_msg.message_id])
 
 # === АВТО-ДЗ И ФОНОВАЯ ЧИСТКА ПРОШЕДШИХ УРОКОВ ===
 def auto_dz_loop():
@@ -2913,6 +2979,23 @@ def cmd_schedule(message):
         sched_json = clean_schedule_json(parse_json_safe(response.text))
         updated_str = now_local().strftime("%d.%m.%Y в %H:%M")
 
+        # --- ВАЛИДАЦИЯ ДАННЫХ ---
+        valid = True
+        if not sched_json or "days" not in sched_json or len(sched_json["days"]) == 0:
+            valid = False
+        else:
+            total_lessons = sum(len(d.get("lessons", [])) for d in sched_json["days"])
+            if total_lessons < 5: # Пример порога валидации
+                valid = False
+
+        if not valid:
+            # Отправляем уведомление админу (владельцу)
+            try:
+                bot.send_message(ADMIN_IDS[0], f"⚠️ <b>Ошибка парсинга Excel</b>\nКласс: {cls}\nПохоже, формат таблицы изменился или ИИ вернул слишком мало данных.\nПроверьте результат в чате.")
+            except: pass
+            safe_edit(status_msg.chat.id, status_msg.message_id, "❌ Ошибка валидации данных расписания.")
+            return
+
         safe_edit(status_msg.chat.id, status_msg.message_id, "🎨 <b>Шаг 3/3</b> · Рисую таблицу расписания...")
         plan_st, _, _ = get_plan_status(c)
         show_wm = (plan_st != "pro")
@@ -3134,6 +3217,7 @@ def handle_callbacks(call):
         prune_expired_homework(data, chat_id)
         c = get_chat(data, chat_id)
         text, kb = group_menu_view(c)
+        # Если нажата кнопка на медиа или старом сообщении бота - удаляем и шлем новое
         if is_media_msg or msg_id in c["last_bot_msgs"].get("dz", []):
             delete_prev_bot_msgs(chat_id, "dz")
             delete_prev_bot_msgs(chat_id, "menu")
@@ -3332,14 +3416,14 @@ def handle_callbacks(call):
             "❓ <b>Команды ассистента</b>\n\n"
             "• <code>/menu</code> — главная панель\n"
             "• <code>/dz</code> — ДЗ (завтра / послезавтра / неделя + авто-фото и контрольные)\n"
-            "• <code>/save</code> — вручную сохранить сообщение/фото в базу\n"
+            "• <code>/save</code> — вручную сохранить сообщение/фото в базу ДЗ\n"
             "• <code>/tests</code> — контрольные и дедлайны\n"
             "• <code>/addtest</code> — добавить к/р вручную\n"
-            "• <code>/base</code> — база ДЗ с удалением кнопками\n"
+            "• <code>/base</code> — база ДЗ\n"
             "• <code>/top</code> — топ спасителей класса\n"
             "• <code>/raspisanie</code> — ответь на <b>.xlsx</b> или фото\n"
-            "• <code>/ask вопрос</code> — спросить ИИ по базе\n"
-            "• <code>/setup 10-2</code> — настройка класса и ветки\n\n"
+            "• <code>/ask вопрос</code> — спросить ИИ по базе класса\n"
+            "• <code>/setup 10-2</code> — настройка класса и ветки и защиты\n\n"
             "<i>💡 Прошедшее ДЗ удаляется автоматически по расписанию.</i>"
         )
         safe_edit(chat_id, msg_id, text, reply_markup=back_kb())
