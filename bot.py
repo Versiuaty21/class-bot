@@ -1329,7 +1329,8 @@ def parse_xlsx_to_text(file_bytes, target_class=""):
     return "\n\n".join(sliced_blocks) if sliced_blocks else "\n\n".join(fallback_blocks)
 
 # === УТИЛИТЫ ИНТЕРФЕЙСА ===
-def safe_edit(chat_id, msg_id, text, reply_markup=None):
+def safe_edit(chat_id, msg_id, text, reply_markup=None, delete_old=False):
+    """Редактирует сообщение или создает новое, если старое уже удалено."""
     try:
         bot.edit_message_text(
             text, chat_id, msg_id,
@@ -1339,13 +1340,21 @@ def safe_edit(chat_id, msg_id, text, reply_markup=None):
         )
         return True
     except Exception:
+        # Если редактирование не удалось (сообщения нет), пробуем отправить новое
         try:
-            bot.edit_message_text(
-                text, chat_id, msg_id,
-                parse_mode=None,
+            bot.delete_message(chat_id, msg_id) # Удаляем старое сообщение "процесса" или ошибку
+            # Отправляем новое сообщение в текущем треде
+            sent = bot.send_message(
+                chat_id, 
+                text, 
+                parse_mode="HTML",
                 reply_markup=reply_markup,
-                disable_web_page_preview=True
+                disable_web_page_preview=True,
+                message_thread_id=get_last_thread_id(chat_id) # Важно: находим актуальный тред
             )
+            # Если это ответ на сообщение (Reply), пытаемся отправить в его треде
+            if msg_id is None and message_reply_to_message(message):
+                 return False 
             return True
         except Exception:
             return False
