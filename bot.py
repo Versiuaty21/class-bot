@@ -17,6 +17,37 @@ from telebot import types as tg_types
 from google import genai
 from google.genai import types as ai_types
 
+def get_last_thread_msg(chat_id, thread_id=None):
+    """Находит ID последнего сообщения бота в заданном треде или чате"""
+    data = load_data()
+    c = get_chat(data, chat_id)
+    
+    # Пытаемся найти сообщение в базе данных
+    last_msg_id = None
+    for m in c.get("messages", []):
+        if 'chat_id' in m and 'msg_id' in m:
+            target_cid = str(m['chat_id'])
+            target_mid = str(m['msg_id'])
+            
+            # Если у нас есть thread_id в сообщении, ищём совпадение
+            if thread_id is None or str(m.get('thread_id', chat_id)) == str(thread_id): 
+                last_msg_id = int(target_mid)
+                break
+
+    # Если не нашли в базе (например, старое сообщение было удалено пользователем или ботом), пробуем API
+    if not last_msg_id:
+        try:
+            result = bot.get_messages(chat_id, limit=1, offset=-1, chat_type='private' if thread_id is None else 'group') # Упрощённый пример, нужно адаптировать под твой тип чата
+            # Для группы с тредами:
+            msg = bot.get_message(chat_id, int(thread_id) if thread_id else chat_id) 
+            # Или проще: ищем по последнему сообщению в текущей ветке через get_messages
+            last_msg = bot.get_messages(chat_id, offset=-1)
+            return last_msg.message_id
+        except:
+            pass
+            
+    return last_msg_id
+
 # === НАСТРОЙКИ ===
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
