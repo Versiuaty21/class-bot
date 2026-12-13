@@ -17,37 +17,6 @@ from telebot import types as tg_types
 from google import genai
 from google.genai import types as ai_types
 
-def get_last_thread_msg(chat_id, thread_id=None):
-    """Находит ID последнего сообщения бота в заданном треде или чате"""
-    data = load_data()
-    c = get_chat(data, chat_id)
-    
-    # Пытаемся найти сообщение в базе данных
-    last_msg_id = None
-    for m in c.get("messages", []):
-        if 'chat_id' in m and 'msg_id' in m:
-            target_cid = str(m['chat_id'])
-            target_mid = str(m['msg_id'])
-            
-            # Если у нас есть thread_id в сообщении, ищём совпадение
-            if thread_id is None or str(m.get('thread_id', chat_id)) == str(thread_id): 
-                last_msg_id = int(target_mid)
-                break
-
-    # Если не нашли в базе (например, старое сообщение было удалено пользователем или ботом), пробуем API
-    if not last_msg_id:
-        try:
-            result = bot.get_messages(chat_id, limit=1, offset=-1, chat_type='private' if thread_id is None else 'group') # Упрощённый пример, нужно адаптировать под твой тип чата
-            # Для группы с тредами:
-            msg = bot.get_message(chat_id, int(thread_id) if thread_id else chat_id) 
-            # Или проще: ищем по последнему сообщению в текущей ветке через get_messages
-            last_msg = bot.get_messages(chat_id, offset=-1)
-            return last_msg.message_id
-        except:
-            pass
-            
-    return last_msg_id
-
 # === НАСТРОЙКИ ===
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
@@ -128,6 +97,8 @@ SUBJECT_EXACT = {
     "доп", "дз", "финграм"
 }
 
+# Группы предметов для точной привязки ДЗ к урокам в расписании
+# ВАЖНО: физкультура (pe) проверяется раньше физики (physics)!
 SUBJECT_GROUPS = [
     ("pe", ("физкульт", "физр", "физ-р", "спорт"), {"фк"}),
     ("physics", ("физик",), {"физ"}),
@@ -902,7 +873,7 @@ def find_font_paths():
             )
             bold = "/tmp/Roboto-Bold.ttf"
         except Exception:
-            pass
+            bold = reg
 
     return reg, bold
 
@@ -1346,7 +1317,7 @@ def parse_xlsx_to_text(file_bytes, target_class=""):
                 meta_str = " | ".join(meta)
                 lines.append(f"{meta_str} || ПРЕДМЕТ: {subj or '[ПУСТО]'} || КАБ: {room}")
 
-            sliced_blocks.append("\n\n".join(lines))
+            sliced_blocks.append("\n".join(lines))
         else:
             fb = [f"=== ЛИСТ: {name} ==="]
             for row in grid:
@@ -1355,13 +1326,12 @@ def parse_xlsx_to_text(file_bytes, target_class=""):
                     vals.pop()
                 if any(vals):
                     fb.append(" | ".join(vals))
-            fallback_blocks.append("\n\n".join(fb))
+            fallback_blocks.append("\n".join(fb))
 
     return "\n\n".join(sliced_blocks) if sliced_blocks else "\n\n".join(fallback_blocks)
 
 # === УТИЛИТЫ ИНТЕРФЕЙСА ===
-def safe_edit(chat_id, msg_id, text, reply_markup=None, delete_old=False):
-    """Редактирует сообщение или создает новое, если старое уже удалено."""
+def safe_edit(chat_id, msg_id, text, reply_markup=None):
     try:
         bot.edit_message_text(
             text, chat_id, msg_id,
@@ -1371,21 +1341,13 @@ def safe_edit(chat_id, msg_id, text, reply_markup=None, delete_old=False):
         )
         return True
     except Exception:
-        # Если редактирование не удалось (сообщения нет), пробуем отправить новое
         try:
-            bot.delete_message(chat_id, msg_id) # Удаляем старое сообщение "процесса" или ошибку
-            # Отправляем новое сообщение в текущем треде
-            sent = bot.send_message(
-                chat_id, 
-                text, 
-                parse_mode="HTML",
+            bot.edit_message_text(
+                text, chat_id, msg_id,
+                parse_mode=None,
                 reply_markup=reply_markup,
-                disable_web_page_preview=True,
-                message_thread_id=get_last_thread_id(chat_id) # Важно: находим актуальный тред
+                disable_web_page_preview=True
             )
-            # Если это ответ на сообщение (Reply), пытаемся отправить в его треде
-            if msg_id is None and message_reply_to_message(message):
-                 return False 
             return True
         except Exception:
             return False
@@ -1428,7 +1390,7 @@ def paywall_view(feature_name="эта функция"):
         f"</blockquote>\n\n"
         f"<b>Что открывается в Pro:</b>\n"
         f"• Авто-таблица расписания из Excel без водяного знака\n"
-        f"• Авто-прикрепление фото к сводке ДЗ\n"
+        f"• Авто-прикрепление фото к ДЗ\n"
         f"• Ежедневное Авто-ДЗ в чат\n"
         f"• ДЗ на «Послезавтра» и «Неделю» + чек-лист в ЛС\n"
         f"• Трекер контрольных и ИИ-поиск <code>/ask</code>"
@@ -1439,7 +1401,7 @@ def paywall_view(feature_name="эта функция"):
     return text, kb
 
 def group_pro_view(c, chat_id):
-    status, days_left, _ = get_plan_status(c)
+    status, days_left, until_str = get_plan_status(c)
     cls = html.escape(c.get("class_name") or "чат")
 
     if status == "pro":
@@ -1598,10 +1560,10 @@ def dm_guide_view():
         "<code>/setup 10-2</code> <i>(вместо 10-2 укажи ваш класс)</i>\n"
         "Бот сам привяжется к этой ветке и запомнит класс.\n\n"
         "<b>Шаг 3 · Загрузи расписание</b>\n"
-        "Ответь (Reply) командой <code>/raspisanie</code> на файл Excel с расписанием\n\n"
+        "Ответь (Reply) командой <code>/raspisanie</code> на школьный файл <b>.xlsx</b>, PDF или фото.\n\n"
         "<b>Шаг 4 · Пишите ДЗ через двоеточие</b>\n"
         "<blockquote><code>русский: упр. 142</code>\n<code>алгебра:</code> + прикрепленное фото доски</blockquote>\n"
-        "Если кто-то забыл двоеточие — просто ответьте на сообщение командой <code>/save</code>."
+        "Если кто-то забыл двоеточие — просто ответь на сообщение командой <code>/save</code>."
     )
     kb = tg_types.InlineKeyboardMarkup()
     url = add_to_group_url()
@@ -2148,7 +2110,7 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
                 link_str = f' <a href="{link}">→</a>' if link else ""
                 line = f"{emoji} <b>{html.escape(subj)}:</b> {html.escape(hw)}{link_str}"
 
-                # Привязываем контрольную к этому же предмету, если она в этот день
+                # Прикрепляем контрольную к этому же предмету, если она в этот день
                 for t in day_tests:
                     if t["id"] not in used_test_ids and match_test_to_subject(t.get("subject", ""), subj):
                         used_test_ids.add(t["id"])
@@ -2336,7 +2298,6 @@ def build_homework_summary(data, chat_id, mode="1", is_auto=False):
 def send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items):
     sent_ids = []
     try:
-        # Если есть только одно фото и текст короткий - шлем одним сообщением с подписью
         if len(photo_items) == 1 and len(full_text) <= 1020:
             sent = bot.send_photo(
                 chat_id,
@@ -2349,7 +2310,6 @@ def send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items):
             sent_ids.append(sent.message_id)
             return sent_ids
 
-        # Если есть одно фото - шлем его отдельно с подписью предмета
         if len(photo_items) == 1:
             p_sent = bot.send_photo(
                 chat_id,
@@ -2359,7 +2319,6 @@ def send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items):
                 message_thread_id=thread_id
             )
             sent_ids.append(p_sent.message_id)
-        # Если несколько фото - шлем их одним альбомом (Media Group)
         elif len(photo_items) > 1:
             media = []
             for pid, subj_lbl in photo_items[:10]:
@@ -2368,7 +2327,6 @@ def send_dz_bundle(chat_id, thread_id, full_text, kb, photo_items):
             group_msgs = bot.send_media_group(chat_id, media, message_thread_id=thread_id)
             sent_ids.extend([m.message_id for m in group_msgs])
 
-        # Текстовая сводка всегда идет отдельным сообщением (или альбомом с текстом, если фото мало)
         txt_sent = bot.send_message(
             chat_id,
             full_text,
@@ -2534,31 +2492,6 @@ def store_homework_entry(chat_id, msg_id, author_id, author_name, text_content, 
 
     save_data(data)
     return entry_id
-    
-    def find_last_bot_msg_in_thread(chat_id, thread_id):
-    """Находит ID последнего сообщения бота в треде или чате для редактирования"""
-    try:
-        data = load_data()
-        c = get_chat(data, chat_id)
-        
-        # Ищем сообщение, которое принадлежит этому треду (или чату, если тред не задан)
-        for m in c.get("messages", []):
-            # Проверяем thread_id. Если thread_id в базе есть, значит это ветка.
-            if m.get("thread_id") == thread_id: 
-                return m.get("msg_id") # msg_id - это настоящий ID сообщения в Telegram
-        
-        # Если треда нет (работаем во всем чате), ищем последнее сообщение с thread_id, равным chat_id (или None)
-        # Но у тебя в базе thread_id хранится как строка. Если ветки нет, thread_id может быть None или отсутствовать.
-        # Ищем последнее сообщение, где thread_id совпадает с текущим чатом или отсутствует
-        if not thread_id:
-            for m in c.get("messages", []):
-                if m.get("msg_id"): # Есть msg_id
-                    return m.get("msg_id") 
-                    
-    except Exception as e:
-        print(f"Ошибка поиска сообщения в базе: {e}")
-        
-    return None
 
 # === АВТОПРИВЕТСТВИЕ ПРИ ДОБАВЛЕНИИ В НОВЫЙ ЧАТ ===
 @bot.my_chat_member_handler()
@@ -2661,7 +2594,10 @@ def cmd_pro(message):
 
     parts = (message.text or "").split()
     if len(parts) < 3 or not parts[1].lstrip("-").isdigit() or not parts[2].isdigit():
-        bot.reply_to(message, "Формат: <code>/pro ID_чата ДНИ</code>\nПример: <code>/pro -1001234567890 30</code>")
+        bot.reply_to(
+            message,
+            "Формат: <code>/pro ID_чата ДНИ</code>\nПример: <code>/pro -1001234567890 30</code>"
+        )
         return
 
     target_cid = int(parts[1])
@@ -2849,35 +2785,6 @@ def cmd_setup(message):
 def cmd_id(message):
     tid = message.message_thread_id
     bot.reply_to(message, f"🆔 <b>ID ветки:</b> <code>{tid}</code>\n💬 <b>ID чата:</b> <code>{message.chat.id}</code>")
-    def find_last_bot_msg_in_thread(chat_id, thread_id):
-    """Ищет последнее сообщение бота в треде или чате"""
-    try:
-        # Считываем последние 5 сообщений из базы данных для этого чата
-        data = load_data()
-        c = get_chat(data, chat_id)
-        
-        # Ищем сообщение, которое принадлежит этому треду (или чату, если тред не задан)
-        for m in c.get("messages", []):
-            # Проверяем, есть ли у сообщения thread_id. Если нет — значит это чат без треда
-            if m.get("thread_id") == thread_id or not m.get("thread_id"): 
-                if m.get("author") and "class-bot" in str(m.get("author", "")).lower(): # Проверка, что это сообщение бота (по имени или ID)
-                    # В твоем коде author обычно имя пользователя. Нам нужно найти сообщение, которое было отправлено ботом.
-                    # Проще всего проверить по наличию "bot" в тексте или специальному маркеру, если он есть.
-                    # Но у тебя нет поле is_bot. Поэтому будем искать по последнему ID сообщения, если это сообщение не удалено.
-                    # Самый надежный способ: просто возвращаем ID последнего сохраненного сообщения в базе для этого треда/чата
-                    return m.get("id") # В твоем коде 'id' - это внутренний ID сообщения в базе (next_id), а не Telegram Message ID!
-    except Exception as e:
-        pass
-    
-    # Если не нашли в базе, пробуем API (если сообщение еще существует)
-    try:
-        msg = bot.get_messages(chat_id, limit=1, offset=-1, chat_type='private' if not thread_id else 'group') 
-        # Это сложный момент без полного контекста. Лучше всего искать по callback_query или специальному маркеру.
-        return None
-    except:
-        pass
-        
-    return None
 
 @bot.message_handler(commands=["dz", "дз"])
 def cmd_dz(message):
@@ -3073,23 +2980,6 @@ def cmd_schedule(message):
         sched_json = clean_schedule_json(parse_json_safe(response.text))
         updated_str = now_local().strftime("%d.%m.%Y в %H:%M")
 
-        # --- ВАЛИДАЦИЯ ДАННЫХ ---
-        valid = True
-        if not sched_json or "days" not in sched_json or len(sched_json["days"]) == 0:
-            valid = False
-        else:
-            total_lessons = sum(len(d.get("lessons", [])) for d in sched_json["days"])
-            if total_lessons < 5: # Пример порога валидации
-                valid = False
-
-        if not valid:
-            # Отправляем уведомление админу (владельцу)
-            try:
-                bot.send_message(ADMIN_IDS[0], f"⚠️ <b>Ошибка парсинга Excel</b>\nКласс: {cls}\nПохоже, формат таблицы изменился или ИИ вернул слишком мало данных.\nПроверьте результат в чате.")
-            except: pass
-            safe_edit(status_msg.chat.id, status_msg.message_id, "❌ Ошибка валидации данных расписания.")
-            return
-
         safe_edit(status_msg.chat.id, status_msg.message_id, "🎨 <b>Шаг 3/3</b> · Рисую таблицу расписания...")
         plan_st, _, _ = get_plan_status(c)
         show_wm = (plan_st != "pro")
@@ -3176,84 +3066,13 @@ def cmd_ask(message):
 def handle_callbacks(call):
     chat_id = call.message.chat.id
     msg_id = call.message.message_id
-    thread_id = call.message.message_thread_id # Получаем текущий тред из сообщения с кнопкой
+    thread_id = call.message.message_thread_id
     cb = call.data or ""
-    
-    # === НОВАЯ ЛОГИКА: Ищем сообщение для редактирования или создаем новое, если его нет ===
-    target_editable_msg_id = None
-    
-    try:
-        # 1. Если у нас есть callback_query от сообщения бота (который мы сами отправили ранее), берем его ID
-        if call.from_user.id == bot.get_me().id: # Проверка, что это запрос от самого бота (редкий случай, но бывает)
-             pass 
-        else:
-            # 2. Если callback_query пришел в ответ на сообщение, которое мы отправили ранее (например, меню, ДЗ), 
-            #    то msg_id уже верно указывает на него. Редактируем его сразу!
-            target_editable_msg_id = msg_id
-
-    except Exception as e:
-        pass
+    is_media_msg = bool(call.message.photo or call.message.document)
 
     if cb == "noop":
         bot.answer_callback_query(call.id)
         return
-
-    # --- ЛОГИКА ОТВЕТА НА КОМАНДЫ И КНОПКИ ---
-    
-    # 1. Обработка меню, ДЗ, Базы, Тестов и т.д.
-    # Если кнопка относится к командам (dz:1, dz:week, base:, tests:), нам нужно создать новое сообщение или редактировать старое
-    
-    if cb.startswith("dz:") or cb.startswith("base:") or cb.startswith("tests:") or cb == "act_menu" or cb == "act_top":
-        # ЛОГИКА: Сначала пробуем найти последнее сообщение бота в этом треде, чтобы отредактировать его
-        # Если такого сообщения нет (пользователь удалил его или это новый тред), создаем новое
-        
-        found_msg_id = find_last_bot_msg_in_thread(chat_id, thread_id)
-        
-        # Функция-помощник для отправки контента
-        def send_content(text, reply_markup):
-            nonlocal target_editable_msg_id
-            if found_msg_id:
-                # Редактируем старое сообщение
-                try:
-                    bot.edit_message_text(chat_id=chat_id, message_id=int(found_msg_id), text=text, parse_mode="HTML", reply_markup=reply_markup)
-                    # Удаляем "процессинг" сообщение, если оно есть
-                    if found_msg_id != int(target_editable_msg_id) and target_editable_msg_id:
-                        try:
-                            bot.delete_message(chat_id, target_editable_msg_id)
-                        except: pass
-                except Exception as e:
-                    # Если редактирование не удалось (например, сообщение удалено), отправляем новое в этом треде
-                    try:
-                        bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=reply_markup, message_thread_id=thread_id)
-                        return found_msg_id # Возвращаем ID нового сообщения
-                    except Exception as e2:
-                        pass 
-                return found_msg_id # ID редактируемого сообщения
-            else:
-                # Если сообщение не найдено, создаем новое в треде (если тред существует) или в чате
-                try:
-                     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=reply_markup, message_thread_id=thread_id if thread_id else None)
-                     return target_editable_msg_id or msg_id # Возвращаем ID нового сообщения
-                except Exception as e3:
-                    pass
-        
-        # Пример использования в зависимости от типа cb (нужно доработать под конкретные кейсы, но логика такая):
-        if cb in ("act_menu", "dz:1", "dz:2", "dz:week"):
-             # Здесь вызываешь build_base_view или run_homework_flow и получаешь текст и кнопки
-             # Затем передаешь их в send_content
-             pass
-
-    # 2. Обработка настроек (setup)
-    elif cb.startswith("setup:"):
-        # ... твоя логика setup ...
-        pass
-    
-    # 3. Обработка Pro
-    elif cb.startswith("pro:"):
-        # ... твоя логика pro ...
-        pass
-
-    bot.answer_callback_query(call.id)
 
     # --- Кнопки лички (DM) ---
     if cb.startswith("dm_info:"):
@@ -3382,7 +3201,6 @@ def handle_callbacks(call):
         prune_expired_homework(data, chat_id)
         c = get_chat(data, chat_id)
         text, kb = group_menu_view(c)
-        # Если нажата кнопка на медиа или старом сообщении бота - удаляем и шлем новое
         if is_media_msg or msg_id in c["last_bot_msgs"].get("dz", []):
             delete_prev_bot_msgs(chat_id, "dz")
             delete_prev_bot_msgs(chat_id, "menu")
@@ -3581,14 +3399,14 @@ def handle_callbacks(call):
             "❓ <b>Команды ассистента</b>\n\n"
             "• <code>/menu</code> — главная панель\n"
             "• <code>/dz</code> — ДЗ (завтра / послезавтра / неделя + авто-фото и контрольные)\n"
-            "• <code>/save</code> — вручную сохранить сообщение/фото в базу ДЗ\n"
+            "• <code>/save</code> — вручную сохранить сообщение/фото в базу\n"
             "• <code>/tests</code> — контрольные и дедлайны\n"
             "• <code>/addtest</code> — добавить к/р вручную\n"
-            "• <code>/base</code> — база ДЗ\n"
+            "• <code>/base</code> — база ДЗ с удалением кнопками\n"
             "• <code>/top</code> — топ спасителей класса\n"
             "• <code>/raspisanie</code> — ответь на <b>.xlsx</b> или фото\n"
-            "• <code>/ask вопрос</code> — спросить ИИ по базе класса\n"
-            "• <code>/setup 10-2</code> — настройка класса и ветки и защиты\n\n"
+            "• <code>/ask вопрос</code> — спросить ИИ по базе\n"
+            "• <code>/setup 10-2</code> — настройка класса и ветки\n\n"
             "<i>💡 Прошедшее ДЗ удаляется автоматически по расписанию.</i>"
         )
         safe_edit(chat_id, msg_id, text, reply_markup=back_kb())
