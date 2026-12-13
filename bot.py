@@ -3562,4 +3562,3 @@ if __name__ == "__main__":
     threading.Thread(target=github_sync_worker, daemon=True).start()
     threading.Thread(target=auto_dz_loop, daemon=True).start()
     bot.infinity_polling(allowed_updates=["message", "callback_query", "my_chat_member"])
-```
